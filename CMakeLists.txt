@@ -65,7 +65,7 @@ if(NOT TARGET Boost::ut)
   add_library(Boost::ut ALIAS ut)
 endif()
 target_compile_features(ut INTERFACE cxx_std_20)
-target_sources(ut INTERFACE FILE_SET HEADERS BASE_DIRS include FILES include/boost/ut.hpp)
+target_sources(ut INTERFACE FILE_SET HEADERS BASE_DIRS include FILES include/boost/ut.hpp include/boost/ut/ub.hpp)
 install(
   TARGETS ut
   EXPORT ut_Targets

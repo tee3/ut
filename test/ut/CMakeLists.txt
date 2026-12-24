@@ -28,6 +28,7 @@ else()
 endif()
 
 ut(ut)
+ut(ub)
 
 # These tests end the program with an error on purpose, so they cannot
 # run after the build.

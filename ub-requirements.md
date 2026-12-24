@@ -1,0 +1,603 @@
+# Benchmark requirements
+
+Boost.UT [1] writes benchmarks and scaling tests as tests, with four
+literals beside `_test`.
+
+1. `_benchmark` measures a function and reports its time and its performance counters.
+2. `_omicron` tests that a function's time and instruction count grow at most as fast as an expected complexity.
+3. `_omega` tests that it grows at least as fast.
+4. `_theta` tests that it grows exactly as fast.
+
+A CMake function predicts the cycles of a benchmarked function on
+named CPUs with `llvm-mca` [9].
+
+This document states what Boost.UT's benchmarks do.  It serves as
+their requirements as well as their description.
+
+## Benchmarks
+
+### Use
+
+```cpp
+#include <boost/ut/ub.hpp>
+
+using boost::ut::operator""_benchmark;
+
+auto x = 2.0;
+
+"square"_benchmark = [&x] { return x * x; };
+```
+
+The benchmarks are in `boost/ut/ub.hpp`, μb for micro-benchmark as μt
+is micro-test, so that tests without benchmarks compile as fast as
+before.  Assigning a function to `"name"_benchmark` registers an
+ordinary Boost.UT test of type `benchmark`, as `"name"_test` registers
+one of type `test`, whose body measures the function.  Benchmarks and tests therefore share a
+program, and Boost.UT's runner, reporter, tags and assertions apply to
+benchmarks unchanged.  The using-declaration brings in the literal
+alone, not Boost.UT's operators.
+
+The function takes no arguments and returns an object, of any type
+that can be destroyed, such as a `std::string`.  It reads its inputs from outside itself, as `x` above, so that
+the compiler cannot compute them in advance.
+
+The test logs one line for each benchmark.  Boost.UT shows the logs
+of passing tests when the program runs with `--success`, and the
+program passes its arguments to `run`.  The line below comes from the
+`string creation` benchmark in `example/ub.cpp`, on a computer
+without performance counters.
+
+```text
+string creation: minimum 0.494 ns, median 0.500 ns, deviation 1.1%, counters unavailable, 11 samples of 2097152 iterations
+```
+
+`boost::ut::benchmark` sets the options of one benchmark.  The line
+below takes 101 samples.
+
+```cpp
+boost::ut::benchmark{.name = "x", .options = {.samples = 101}} = f;
+```
+
+### Measurement
+
+Boost.UT measures as nanobench does [2].  It doubles the number of
+iterations in a sample until one sample lasts at least 1 ms and at
+least 1000 resolutions of `std::chrono::steady_clock`.  The clock
+resolution is the smallest step the clock shows in ten tries.  The
+doubling also warms up caches and branch predictors, so nanobench and
+Boost.UT need no separate warm-up.  Boost.UT then times 11
+samples of that many iterations, the number of samples nanobench
+uses.  `boost::ut::sampler` does the calibration once and takes one
+sample at a time, and `boost::ut::measure` takes the samples in a
+row.
+
+The report gives three numbers for each benchmark.  The minimum time
+per iteration is the estimate least disturbed by noise.  Chen and
+Revels recommend it because noise on a computer only ever adds time
+[6].  The minimum is the number to compare between builds of the same
+code, such as builds for different x86-64 levels on one machine.  The
+median gives the typical cost.  The median absolute deviation divided
+by the median measures the spread.  It equals nanobench's error
+percentage, and Boost.UT marks a benchmark "unstable" when it
+reaches 5 %, the point at which nanobench warns.
+
+Google Benchmark [3] grows the iterations until a run lasts 0.5 s and
+reports the mean, median, standard deviation and coefficient of
+variation over repetitions.  Criterion.rs [4] fits a line to the times
+of samples of d, 2d, up to Nd iterations and gives bootstrap
+confidence intervals.  Catch2 [5] takes 100 samples and resamples them
+100,000 times for confidence intervals of the mean and standard
+deviation.  Boost.UT reports none of these confidence intervals.
+
+`boost::ut::result_keeper` keeps every result, so that the compiler
+computes it, and writes nothing else while the results are timed.
+Before the clock starts, it publishes the address of the storage for
+the result in a `std::atomic`.  Each call constructs its result in
+that storage, destroying the one before, and a
+`std::atomic_signal_fence` follows.  After the clock stops, it
+withdraws the address.  A signal handler on the same thread could read
+the result through the published address after each fence, so the
+compiler stores every result.  The fence is no instruction, and the
+atomic is written only outside the timed loop.  The standard does not
+oblige a compiler to keep work that nothing reads, and no method in
+standard C++ does.  Clang and GCC keep the work this way as they do
+with inline assembly.  The tools above use inline assembly or compiler
+barriers for this, and Boost.UT uses standard C++ only.
+`result_keeper` is the one place that decides how results are kept,
+so that another way can replace it.
+
+Clang 21 and 23 compiled every other standard method tried into less
+work on an Apple M1 Max, and GCC 16 kept the work with most of them.
+A fence alone, a `std::atomic_ref` load and a relaxed `std::atomic`
+store of part of the result let clang fold the result to a constant
+or remove it.  Storing only the address in a `volatile` pointer stored
+the address and not the result, with both compilers.
+C++26's `std::observable_checkpoint`, in GCC 16, orders observable
+behavior and does not keep work.  Writing every byte of the result to
+a `volatile` object, as Boost.UT did first, kept the work but added
+those writes to every call.
+
+`example/ub.cpp` measures what Boost.UT's `example/benchmark.cpp`
+measures, the creation of a `std::string` holding "hello".  That
+example times one call and keeps the string with an inline assembly
+barrier.  Its time is a tick of the clock, 0 or 42 ns on the M1 Max.
+Measured by Boost.UT's sampler with clang 21 and 23, its body took
+0.97 ns optimized and 22.6 to 25 ns unoptimized, and
+`example/ub.cpp`'s `return std::string{"hello"};` took 0.48 to
+0.49 ns and 23.1 to 23.3 ns.  With GCC 16 they took 1.26 and 0.99 ns
+optimized, and 50 and 47 ns unoptimized.  Both build and destroy the string in every call.  The inline
+assembly also makes the optimized build load the size it has just
+stored, to decide whether to free the string, and that body returns an
+`int` that is kept as well.
+
+Times in nanoseconds depend on the clock frequency, which turbo,
+temperature and power limits change from run to run.  Boost.UT
+reports times as measured and does not convert them to cycles.
+
+### Performance counters
+
+On Linux, the CPU's performance counters give the instructions,
+cycles, branches and branch misses of each iteration through the
+`perf_event_open` system call.  nanobench reads them by default [2].
+Boost.UT runs every sample a second time with the counters on, so
+that reading them takes no part in the times, and reports their
+minimum per iteration beside the time.  Instruction counts barely vary
+between runs, so tests can compare them with the counts theory
+predicts.
+
+Boost.UT reports whatever counters the computer provides.  On
+other systems, or where the kernel or a container refuses access, it
+reports times alone and says that the counters are unavailable.
+
+## Scaling tests
+
+### Use
+
+A scaling test measures a function at sizes it chooses within limits
+it is given and checks that its time and its instruction count grow
+as an expected complexity says.  It passes or fails like any other test.
+
+```cpp
+using boost::ut::operator""_theta;
+
+"find_containing_polyhedron"_theta(
+    boost::ut::limits{.largest = {1 << 20}},
+    boost::ut::complexity::logarithmic) = [&](std::size_t n) {
+  auto geometry = make_geometry_system(n);
+  return [geometry, point] {
+    return geometry.find_containing_polyhedron(point);
+  };
+};
+```
+
+`boost::ut::limits` holds the smallest and the largest value of each
+size of the computation, and a budget of time.  The assigned function receives a size, prepares an
+input of that size, and returns the function to measure.
+Boost.UT measures the returned function as `_benchmark` does, so the
+preparation takes no part in the times.
+
+The classes and terms are in `boost::ut::complexity`, so that names
+such as `linear` stay out of `boost::ut`.  For several sizes, up to
+four, the function receives one argument for each size,
+and the expected complexity is a sum of terms.  Each term gives a
+class for each size.  The test below expects O(N + M), linear in N and
+in M with no term in their product.
+
+```cpp
+using boost::ut::operator""_omicron;
+
+namespace complexity = boost::ut::complexity;
+
+"update_position_estimates"_omicron(
+    boost::ut::limits{.largest = {1024, 256}},
+    complexity::term{complexity::linear, complexity::constant},
+    complexity::term{complexity::constant, complexity::linear}) =
+    [&](std::size_t n, std::size_t m) { ... };
+```
+
+### Sizes
+
+Boost.UT chooses the sizes, since no one chooses them well by hand.
+Each size starts at its smallest, 16 when none is given, and grows by
+the square root of 2, rounded up, to its largest.  The largest is the
+test's limit of memory, which only the test knows, such as the 1 GB
+that `std::accumulate` would need.  The smallest moves the start past
+sizes the test does not mean, such as the caches for
+`std::accumulate`.
+
+The ratio follows from the check.  Whether a set of sizes could decide
+a bound depends only on the terms, the noise floor of 1 % and the
+share of 10 %, so Boost.UT computes it before measuring anything.
+Choosing sizes this way cannot bias the check, since it looks at no
+times.  A 10 % N log N term against N needs 15 sizes from 16 to 262144
+at a ratio of 2, 24 from 16 to 46341 at the square root of 2, and 68
+from 16 to 5312 at the eighth root of 2.  The finer the ratio, the
+less a test measures, but the more it relies on the noise of
+neighbouring sizes being independent, which the effects of small
+sizes and caches are not.  The square root of 2 measures about a third
+as much as 2 for a linear test.  Sizes rounded up are never below the
+ratio's ideal, and with a relative margin of 10^-12 so that 64 times
+the square root of 2 squared stays 128.
+
+The sizes go the whole way to their largest.  A cost that is not the
+expected complexity, such as a step in the cost of each element where
+the data leaves a cache, shows only over the whole range, and sizes
+that stop as soon as the check could decide hide it.  The budget, 30 s
+by default, stops the sizes earlier.  At each step Boost.UT times calls
+at the largest point for at least 1 ms, with their results kept, and
+predicts the time of every point of the next step from it by the
+expected terms, at 2 times 11 samples and as much again to calibrate.
+The sizes stop when the prediction exceeds the budget, before any call
+that would exceed it runs.  Points that need more than 11 samples to
+settle, and costs that grow faster than the expected complexity, make
+a test take longer than its budget, up to 50 s for a 30 s budget.  A
+test whose sizes, within their limits, could not decide its bounds
+fails without measuring.
+
+For several sizes, Boost.UT varies each size over its list twice, once
+with the others at their smallest and once with the others at their
+largest.  The second pass shows terms in the product of the sizes.  It
+also measures the diagonal, the k-th size of every list together, or a
+list's last size if it has fewer.  With the others fixed together, a
+product of sizes is a multiple of the products of fewer of them, and
+only points where several sizes grow at once tell them apart.  Without
+the diagonal, four nested loops over four sizes failed their lower
+bound.  `boost::ut::scaling` sets the options of the measurement.
+
+A scaling test calibrates every point first and then takes rounds of
+one sample of every point.  A slow period of the computer, such as
+other programs running or the thread moving to a slower core, then
+slows every point a little rather than one point entirely.  The rounds
+continue past the first 11 until no point's minimum has dropped by
+more than 1 % in the last 5 rounds, and stop at 101.
+
+A point whose times still change over the run measured no steady
+state, and the test fails.  Mann and Kendall's test finds a trend in
+the order the samples were taken, and the slope of Theil and Sen, the
+median slope between every two samples, gives the change over the
+run.  A trend counts when it is significant at 0.001 and changed the
+times by at least 10 %, since a computer whose speed drifts by 1 or
+2 % over a long run makes trends significant that matter to no
+check.  On an Apple M1 Max, samples of 1024 lookups of a map of
+4194304 keys fell from 1482 ns to 56 ns over the run, and in a run of
+every test no other point changed by more than 6 %.
+
+A scaling test fits the median of each point's samples, not the
+minimum.  The cost of a computation whose work depends on its data,
+such as a sort, varies with the input, and the theory of its average
+case is the expected cost over the inputs.  The minimum over samples
+picks the cheapest inputs measured and leans toward the best case.
+The median is close to the mean when the times cluster, and it still
+ignores the interruptions of the computer, which only ever add time.
+A scaling test therefore measures the average case over the inputs
+the function it is given supplies.  The inputs are the test's
+responsibility, and a test of an average case makes them random and
+makes them before anything is timed.  A worst case needs inputs built
+to be worst, which random inputs are not.
+
+### Complexity classes
+
+Boost.UT names six classes, in increasing order.
+
+1. `constant`, 1.
+2. `logarithmic`, log N.
+3. `linear`, N.
+4. `linearithmic`, N log N.
+5. `quadratic`, N^2.
+6. `polynomial`, N^k with k above 2, reported with the fitted k.
+
+`boost::ut::complexity::power{k}` expects growth as N to the degree
+k, any positive number, such as `power{4}` for N^4, `power{1.5}` for
+N^1.5 and `power{0.5}` for the square root.  A power lies among the
+classes by its degree.
+
+The report of a one-size test gives the slope of log T against log N
+over the larger half of the sizes, at least 3, as information.  It
+decides nothing.
+
+### Bounds
+
+The three literals take their names from Knuth's notations [7].
+Knuth read O(f(N)) as order at most f(N), Omega(f(N)) as order at
+least f(N), and Theta(f(N)) as order exactly f(N).  He spelled the
+first "big Omicron".
+
+1. `_omicron` passes when the upper bound holds, that growth is at most the expected complexity.
+2. `_omega` passes when the lower bound holds, that growth is at least the expected complexity.
+3. `_theta` passes when both hold.
+
+Each registers a test whose type is its bound, `omicron`, `omega` or
+`theta`, so that the report names the bound beside the test.
+
+`_omicron` states the usual requirement, that a computation scales no
+worse than its design.  `_theta` also fails when the time grows more
+slowly than expected, which happens when the compiler removes the work
+or the test measures the wrong thing.  `_omega` states a lower bound,
+for example that a cache really does cost time in proportion to its
+size.
+
+### Theory
+
+Knuth defined the notations for functions of one variable [7].
+Algorithms often have several sizes, such as a geometry system with N
+tags and M polyhedrons.  Several variables are harder than they look,
+because the sizes can grow together in many ways.  Howell showed that
+the usual two-variable definition lacks properties that algorithm
+analysis relies on [8], and Rutanen and others give a definition that
+works for several variables [10].  A bound such as O(N + M) holds
+however N and M grow.  A class for each size alone cannot state it,
+because N + M and N M are both linear in each size with the other
+fixed.  Boost.UT therefore takes the expected complexity as a sum
+of terms.
+
+Goldsmith, Aiken and Wilkerson measure scaling empirically by fitting
+y = a + bx and y = ax^b to measurements over workloads of different
+sizes [11].  Boost.UT fits in the same spirit.
+
+### Deciding a bound
+
+One check decides every scaling test, with one size or several.  It
+fits the medians as a sum of terms by least squares weighted by the
+inverse squares of the medians, so that it minimizes relative
+residuals.  The fitted terms are the expected terms, the terms they
+dominate and a constant.  An expected term dominates itself with some
+of its classes replaced by `constant`, such as N M over N, since every
+factor is at least 1, and with the class of one size one step lower,
+its leading lower-order term, such as N under N log N.  Theta allows
+these terms, and nested loops have them, as the cost of entering each
+inner loop.  In order, the classes are 1, log N, N, N log N, N^2, N^3
+and on, and a `power` lies among them by its degree.  In a term,
+`polynomial` means N^3, or N to the degree of a `power`.
+
+A challenger is an expected term with the class of one size one step
+higher, or the product of all sizes.  A term counts when three things
+hold.
+
+1. Its coefficient is positive.
+2. Noise alone would rarely make it improve the fit as much as it does.
+3. It contributes at least 10 % of the fitted time where every size is at its largest.
+
+The upper bound holds when no challenger, added to the fit, counts.
+The lower bound holds when every expected term counts against the fit
+without it.  A term that is constant in every size counts as present.
+
+The second condition is a one-sided F test with 1 degree of freedom
+for the term [13].  The noise is the variance of the medians relative
+to them, estimated from the samples of each point.  The standard
+deviation of the samples is 1.4826 times their median absolute
+deviation, and the variance of their median pi/2 times that variance
+over their number, as for normally distributed samples.  The relative
+variances are pooled over the points with the number of samples less
+one of each as degrees of freedom, so that 5 points of 12 samples
+give 55.  The noise is at least 1 % relative, because samples taken
+in one process are not independent and understate the noise.  When
+the floor decides, the noise counts as known and the test uses the
+chi-squared distribution of 1 degree of freedom.  One run of the tests
+makes about a hundred comparisons, so each test may find noise
+significant with probability 0.001, divided among the terms it
+compares.
+
+The third condition separates a real change of class from a small
+systematic misfit.  With many samples the F test finds a misfit of a
+few percent significant, such as the cost per level of a search
+rising with the size as the cache fills.  A term that contributes
+less than 10 % of the time at the largest sizes does not change the
+class at the sizes measured.  The report gives the challenger that
+fits best, with its share and its probability.
+
+N and N log N are hard to tell apart.  The log-log slope of N log N is
+1 + 1/ln N, about 1.14 to 1.07 for N from 10^3 to 10^6.  Separating
+them needs sizes spanning several decades, so a test that expects one
+of them spans as many decades as its run time allows.
+
+### Times and instruction counts
+
+A scaling test checks its bound twice, once on the times and once on
+the instructions per call, and passes only when both pass.  The times show what a computer actually spends, including
+caches and memory.  The instruction counts barely vary between runs,
+so they show the growth of the work itself without noise.  A test
+whose times pass and whose counts fail, or the reverse, points at the
+memory system or at noise, and the report gives both checks.  Where
+the computer provides no counters, the test decides on the times
+alone and reports that the counters are unavailable.
+
+## Predicted cycles
+
+`llvm-mca` predicts the cycles per iteration of a loop on a named CPU
+from its machine code [9].  LLVM 22's `llvm-mca` knows `znver4`, the
+AMD Ryzen 7 7700, and `sierraforest`, the Intel Xeon 6710E.
+
+Boost.UT provides a CMake function that compiles a benchmark's
+source file for each requested x86-64 level, finds a named function in
+each compiled object by its symbol, and runs `llvm-mca` on its machine
+code for each requested CPU.  The function prints the predicted
+cycles per call for each level and CPU, and so the theoretical
+speedup of each level before any measurement.  The benchmarked
+function has external linkage so that its symbol exists.  Markers in
+the source would need inline assembly, so Boost.UT uses symbols
+instead.
+
+## Measurements in files
+
+A test program run with `--benchmark tsv` writes the measurements of
+every benchmark and scaling test to a file in the working directory.
+The file's name is the test's name with every character other than a
+letter, a digit, `.`, `_` or `-` replaced by `_`, and `.tsv`.  The
+files are tab-separated values as registered with IANA [12]: a header
+row of field names, then one row per sample, with fields separated by
+tabs and each row ending in a line feed.  No field contains a tab, so
+nothing is quoted.
+
+The fields are the sizes of a scaling test's point, `size_1` and on,
+then `sample`, `iterations`, `time_ns`, `instructions`, `cycles`,
+`branches` and `branch_misses`.  The counters are empty where the
+computer does not provide them.  `tsv` is the only format, and any
+other fails the test.  Boost.UT reads its options only when `main`
+passes its arguments to `run`, and tests run before `run` never see
+them, so the tests that write files belong to a `suite`.
+
+## Theory tests
+
+`test/ut/ub.cpp` is the unit test of `boost/ut/ub.hpp`, as
+`test/ut/ut.cpp` is of `boost/ut.hpp`.  It first tests the statistics
+and the fitting on values whose class is known exactly.  It then
+checks the measurements against computations whose complexity theory
+gives, and fails if the scaling tests do not pass their bounds.
+The suite `theory` holds simple loops.
+
+1. Loops 1 to 5 deep, N each, linear, quadratic, then `power{3}`, `power{4}` and `power{5}`.
+2. A loop halving N, logarithmic, and a loop while j * j < N, `power{0.5}`.
+3. A triangular loop, j below i below N, quadratic.
+4. A halving loop inside a loop over N, and the harmonic loop, j stepping by i up to N for every i up to N, both linearithmic.  The harmonic loop takes N times the harmonic number of N steps, about N ln N.
+5. A loop while j * j < N inside a loop over N, `power{1.5}`.
+6. Four nested loops over four sizes, the product of the four.
+7. Two nested loops over two sizes around a loop halving a third, linear in the two and logarithmic in the third.
+
+The suite `standard library` holds operations whose complexity the
+standard states.
+
+1. N calls of `push_back` on an empty `std::vector` and on an empty `std::deque`, each amortized constant, linear.
+2. `std::ranges::lower_bound` on a sorted vector, logarithmic.
+3. `std::map::find`, logarithmic, and `std::unordered_map::find`, constant.
+4. `std::ranges::make_heap` of a shuffled vector, linear.
+5. `std::ranges::sort` and `std::qsort` of a shuffled vector, linearithmic.
+6. `std::accumulate` over 32 MB to 1 GB, linear, tagged `long`.
+
+`std::ranges::make_heap`, `std::ranges::sort` and `std::qsort` take
+random orderings, made before anything is timed, enough for 2^20
+elements and at least 16.  A timed call copies the next one into a
+buffer allocated beforehand, since the operations rearrange it.
+Rearranging the same order every call let the branch predictor learn
+it at small N.  On an Apple M1 Max, libstdc++'s `std::ranges::sort`
+then took 0.66 ns per N log N step up to N = 1024 and 2.35 ns from
+4096.
+
+The innermost loop bodies take a step, 16 dependent multiply-adds, a
+constant block of work that no compiler can replace by a formula and
+whose cost does not depend on memory.  The step makes the count of
+steps decide the time rather than the loops' own control, whose cost
+per iteration is not constant.  With a single multiply-add inside, the
+time each further halving added to a halving loop varied from 2.6 to
+8.1 ns in an unoptimized build on an Apple M1 Max, and from 0.32 to
+0.58 ns in an optimized one.  With 16 it was 1.4 ns and 0.96 ns per
+multiply-add throughout.  Increments of a `volatile` counter do not
+do either.  A 2-deep loop of them took 0.6 ns per iteration at N = 256
+and 1.4 ns at the other sizes, and the test failed in 5 runs of 10.
+
+The lookups look up keys made before anything is timed.
+`std::map::find` and `std::unordered_map::find` look up every key of
+the container, in a new random order for each pass, as many lookups
+as keys but at least 2^20 and at most 2^26, after one pass over every
+key before anything is timed, so that the lookups that are timed find
+the container as in a steady state.  Fewer lookups would repeat an
+order the branch predictor learns: one order of 16 to 1024 keys let
+`std::map::find` take 2.5 to 6.5 ns on an Apple M1 Max, against 10.5
+to 33.5 ns over 2^20 lookups.  More would take more memory than the
+container.  `std::ranges::lower_bound` searches
+random sorted data for random values, any of which may fall between
+the data.  A test only measures, so the lookups are independent of
+each other, and a computer may run several at once.
+
+`std::accumulate` is linear only beyond the last-level cache, where
+memory bandwidth gives every element the same cost.  On the M1 Max,
+whose L2 holds 12 MB, it took 0.047 ns per element up to 4 MB and
+0.065 ns from 16 MB, and grew faster than linearly between.  The test
+starts at 32 MB and sums the start of one 1 GB buffer at every point.
+Telling N from N log N needs sizes over a factor of about 3000, and
+32 MB to 1 GB is a factor of 32, so the test cannot decide and runs
+only on request.
+
+### Results
+
+Built with clang in an optimized build on an Apple M1 Max, with the
+sizes going the whole way, the tests took about 7.5 min.  Every test
+of `theory` passed but the four nested loops, whose budget stopped
+their sizes at 46 each.  Loops 1 to 5 deep took 9 to 42 sizes, the
+halving loop 117, from 16 to 2^62, and the slopes were 1.00 to 5.00,
+1.08 to 1.09 for N log N and 0.50 and 1.50 for the square roots.  The
+halving loop takes the floor of log2 N steps, a staircase, and pairs
+of sizes a square root of 2 apart cost the same, 29 ns at 16 and 23.
+Over 16 to 1024 it failed as logarithmic with a residual of 7.5 %,
+and over the whole range it passed with 3.7 %.
+
+`std::deque::push_back`, `std::ranges::make_heap`, `std::ranges::sort`
+and `std::qsort` passed over 36 to 41 sizes up to 2^24.  The lookups
+and `std::vector::push_back` failed, because the time of a memory
+access grows as the data leaves each cache.
+
+| Test | N = 16 | 16384 | 524288 | 4194304 |
+|-|-|-|-|-|
+| `std::unordered_map::find` | 3.4 ns | 3.5 ns | 21 ns | 136 ns |
+| `std::ranges::lower_bound` | 4.5 ns | 20.6 ns | 117 ns | 453 ns |
+| `std::map::find` | 11.4 ns | 68 ns | 416 ns | 1112 ns |
+
+libc++'s `std::ranges::lower_bound` took about half as long at powers
+of 2 as between them, 4.6 ns at 16 and 12.2 ns at 23.  Sizes that were
+all powers of 2 never showed it.  Copying a `std::string` of N
+characters, the example's computation, cost about 18 ns up to 182
+characters, stepped at 256, and cost 0.018 ns per character at 4096 to
+5793 and 0.021 to 0.029 ns from 8192, more at powers of 2.  From 32 to
+131072 characters it failed as linear with an N log N share of about
+45 %, so the example has a benchmark only.
+
+The time of an unoptimized build differs from an optimized one by a
+constant factor only where both do the same work at a fixed relative
+cost.  On the M1 Max the factor was 61 for `std::accumulate` at every
+size and 1.54 to 1.6 for the loops, more only at the smallest N.  It
+fell from 2.7 to 1.7 for the halving loop, whose entry is a large part
+of a short loop, from 23 to 8 for
+`lower_bound` and from 2.9 to 1.2 for `sort`, and rose from 41 to 64
+for `push_back`, because cache misses and memory allocation cost both
+builds the same.  Comparing the two builds' files automatically is
+left for later.
+
+## Long tests
+
+Short benchmarks and scaling tests run everywhere.  Long ones carry a
+tag and run on request.  Boost.UT runs a tagged test only when one of
+its tags is requested, so
+`boost::ut::tag("long") / "name"_theta(sizes, linear) = f;`
+is skipped by default.  `boost::ut::skip / "name"_benchmark = f;` never
+runs.  Both need `using boost::ut::operator/;`.
+
+## Choices
+
+Counters are not a separate literal such as `_counters`, and timing is
+not a separate `_timing`.  Times and counters come from the same runs,
+so separate literals would run the function twice.  Which counters
+exist depends on the computer, not on the test, so `_benchmark` reports
+whatever the computer provides.
+
+The benchmark literal is `_benchmark`, the word its tests report as
+their type, as `_test` is for ordinary tests.  The header is
+`boost/ut/ub.hpp`, after the library's own name: μt for micro-test,
+μb for micro-benchmark.
+
+Scaling tests have literals of their own because they differ from
+benchmarks.  Their function takes sizes and returns the function to
+measure, they need an expected complexity, and they pass or fail.  The
+three bounds have three literals, named after Knuth's notations, so
+that each test states its bound in its first word.
+
+Scaling tests take their sizes in their own options.  Boost.UT's
+`|` operator registers one test for each element of a container,
+while a scaling test fits all its sizes in one test.
+
+The `llvm-mca` predictions are a CMake function, not a literal,
+because they work on compiled objects rather than on running code.
+
+## References
+
+1. Kris Jusiak and contributors, Boost.UT, https://github.com/boost-ext/ut.
+2. Martin Ankerl, nanobench reference and tutorial, https://nanobench.ankerl.com/reference.html and https://nanobench.ankerl.com/tutorial.html.
+3. Google Benchmark user guide, https://google.github.io/benchmark/user_guide.html.
+4. Brook Heisler, Criterion.rs, analysis process, https://bheisler.github.io/criterion.rs/book/analysis.html.
+5. Catch2, benchmarks, https://github.com/catchorg/Catch2/blob/devel/docs/benchmarks.md.
+6. Jiahao Chen and Jarrett Revels, Robust benchmarking in noisy environments, 2016, https://arxiv.org/abs/1608.04295.
+7. Donald E. Knuth, Big Omicron and big Omega and big Theta, SIGACT News 8(2):18-24, 1976.
+8. Rodney R. Howell, On Asymptotic Notation with Multiple Variables, Kansas State University, 2008.
+9. LLVM, llvm-mca, the LLVM Machine Code Analyzer, https://llvm.org/docs/CommandGuide/llvm-mca.html.
+10. Kalle Rutanen, Germán Gómez-Herrero, Sirkka-Liisa Eriksson and Karen O. Egiazarian, A general definition of the O-notation for algorithm analysis, https://arxiv.org/abs/1309.3210.
+11. Simon F. Goldsmith, Alex S. Aiken and Daniel S. Wilkerson, Measuring Empirical Computational Complexity, FSE 2007, https://doi.org/10.1145/1287624.1287681.
+12. University of Minnesota Internet Gopher Team, Definition of tab-separated-values (tsv), IANA media type text/tab-separated-values, https://www.iana.org/assignments/media-types/text/tab-separated-values.
+13. Norman R. Draper and Harry Smith, Applied Regression Analysis, third edition, Wiley, 1998, the extra sum of squares and pure error.

@@ -743,6 +743,7 @@ struct cfg {
   static inline bool show_test_names = false;  // <- done
   static inline bool show_reporters = false;   // <- done
   static inline std::string sort_order = "decl";
+  static inline std::string benchmark_format;
   static inline std::size_t rnd_seed = 0;        // 0: use time
   static inline std::string use_colour = "yes";  // <- done
   static inline bool show_lib_identity = false;  // <- done
@@ -770,7 +771,8 @@ struct cfg {
   {"--use-colour", "<yes|no>", std::ref(use_colour), "should output be colourised"},
   {"--libidentify", "", std::ref(show_lib_identity), "report name and version according to libidentify standard"},
   {"--wait-for-keypress", "<never|start|exit|both>", std::ref(wait_for_keypress), "waits for a keypress before exiting"},
-  {"--feature", "<filename>", std::ref(feature_filename), "gherkin feature file, see bdd::gherkin::feature_file()"}
+  {"--feature", "<filename>", std::ref(feature_filename), "gherkin feature file, see bdd::gherkin::feature_file()"},
+  {"--benchmark", "<format>", std::ref(benchmark_format), "write each benchmark's measurements to a file in <format> (tsv)"}
       // clang-format on
   };
 

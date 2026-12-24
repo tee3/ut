@@ -1437,6 +1437,64 @@ Completed =====================================================================
 </p>
 </details>
 
+<details open><summary>&nbsp;&nbsp;&nbsp;&nbsp;Benchmarks</summary>
+<p>
+
+```cpp
+#include <boost/ut.hpp>
+#include <boost/ut/ub.hpp>
+
+namespace ut = boost::ut;
+
+ut::suite<"ub"> ub = [] {
+    using namespace ut;
+
+    "string creation"_benchmark = [] { return std::string{"hello"}; };
+};
+
+int main(int argc, const char** argv) {
+    // the command line is parsed when the test suites are run
+    return ut::cfg<>.run({.argc = argc, .argv = argv});
+}
+```
+
+```
+$ ./ub --success
+UT starts =====================================================================
+Running benchmark "string creation"...
+string creation: minimum 0.471 ns, median 0.489 ns, deviation 3.5%, counters unavailable, 11 samples of 2097152 iterations
+PASSED
+Suite 'ub': all tests passed (0 asserts in 1 tests)
+Completed =====================================================================
+```
+
+> `boost/ut/ub.hpp` (μb, micro-benchmark) is optional, so tests without benchmarks compile as before.
+
+> `"name"_benchmark` measures a function and logs its minimum and median time,
+> its deviation and, on Linux, its instructions, cycles, branches and branch
+> misses.  The function returns any object, which is kept so that the compiler
+> computes it, without timing the keeping.
+
+> `"name"_omicron`, `"name"_omega` and `"name"_theta` measure the function
+> returned for each size and fail unless its times, and its instruction counts
+> where the computer provides them, grow at most as, at least as or exactly as
+> the expected complexity.  The sizes grow by the square root of 2 within
+> `limits`, and a test fails when they cannot tell the expected complexity from
+> its neighbours.  Several sizes take one limit each and a sum of
+> `complexity::term`s.
+
+> Scaling tests fit the median time of each size, so they measure the average
+> case over the inputs the function supplies.  Inputs for an average case are
+> random and made before the function returned is timed.
+
+> The command line option `--benchmark tsv` writes each test's measurements to a
+> tab-separated file in the working directory.
+
+> [Example](example/ub.cpp), [requirements](ub-requirements.md)
+
+</p>
+</details>
+
 <details open><summary>&nbsp;&nbsp;&nbsp;&nbsp;Config</summary>
 <p>
 
@@ -1900,6 +1958,107 @@ namespace boost::inline ext::ut::inline v2_3_1 {
 }
 ```
 
+```cpp
+#include <boost/ut/ub.hpp> /// optional
+
+namespace boost::inline ext::ut::inline v2_3_1 {
+  /**
+   * How a benchmark is measured
+   */
+  struct benchmark_options {
+    std::size_t samples = 11;
+    std::chrono::nanoseconds minimum_sample_time = std::chrono::milliseconds{1};
+    int clock_resolution_multiple = 1000;
+    std::size_t maximum_samples = 101;    /// scaling tests
+    std::size_t settled_rounds = 5;       /// scaling tests
+    double settled_improvement = 0.01;    /// scaling tests
+  };
+
+  /**
+   * Keeps the results of a function, so that the compiler computes them,
+   * and writes nothing else while they are timed
+   * The one place that decides how results are kept
+   */
+  template <class R>
+  class result_keeper {
+   public:
+    result_keeper();   /// publishes where the result is
+    ~result_keeper();  /// withdraws it
+    template <class F>
+    void keep(F& f);   /// constructs f()'s result in place
+  };
+
+  /**
+   * Registers a benchmark
+   * @example benchmark{.name = "name", .options = {.samples = 101}} = f;
+   */
+  struct benchmark {
+    std::string_view name{};
+    std::vector<std::string_view> tag{};
+    benchmark_options options{};
+    auto operator=(auto f) const; /// f() returns an object
+  };
+
+  namespace complexity {
+    enum class growth { constant, logarithmic, linear, linearithmic, quadratic, polynomial };
+    inline constexpr auto constant = growth::constant; /// and the others
+
+    /**
+     * Growth as N to a degree, such as power{1.5}
+     */
+    struct power { double degree{}; };
+
+    /**
+     * A class or power for each size
+     * @example term{linear, logarithmic} is N log M
+     */
+    struct term;
+  }
+
+  /**
+   * One value for each size of the computation, up to four; the sizes
+   * grow by the square root of 2 from smallest (16 if empty) to largest
+   * while the predicted time of the test stays within the budget
+   */
+  struct limits {
+    std::vector<std::size_t> smallest{};
+    std::vector<std::size_t> largest{};
+    std::chrono::nanoseconds budget = std::chrono::seconds{30};
+  };
+
+  enum class bound { omicron, omega, theta };
+
+  /**
+   * Registers a scaling test
+   * f(sizes...) returns the function to measure
+   */
+  struct scaling {
+    std::string_view name{};
+    std::vector<std::string_view> tag{};
+    bound kind{};
+    ut::limits limits{};
+    std::vector<complexity::term> expected{};
+    benchmark_options options{};
+    auto operator=(auto f) const;
+  };
+
+  namespace literals {
+    /**
+     * @example "name"_benchmark = [] { return f(); };
+     */
+    [[nodiscard]] auto operator""_benchmark(const char*, std::size_t);
+
+    /**
+     * @example "name"_theta(limits{.largest = {1 << 20}}, complexity::linear) =
+     *              [](std::size_t n) { return [n] { return f(n); }; };
+     */
+    [[nodiscard]] auto operator""_omicron(const char*, std::size_t); /// at most
+    [[nodiscard]] auto operator""_omega(const char*, std::size_t);   /// at least
+    [[nodiscard]] auto operator""_theta(const char*, std::size_t);   /// exactly
+  }
+}
+```
+
 </p>
 </details>
 
@@ -2274,6 +2433,8 @@ All tests passed (4 asserts in 3 tests)
 <p>
 
 > [Example benchmark](example/benchmark.cpp)
+
+> Benchmarks and scaling tests are in the optional `boost/ut/ub.hpp` ([Example](example/ub.cpp))
 
 > Consider using one of the following frameworks
 
