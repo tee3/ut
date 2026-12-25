@@ -12,6 +12,7 @@
 #include <atomic>
 #include <boost/ut.hpp>
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <concepts>
@@ -23,10 +24,12 @@
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -670,13 +673,42 @@ struct trend {
                          (count - 1.0) / median(samples)};
 }
 
-/// Whether a point's samples did not settle: they trend, significant at
-/// significance_level on both sides, and changed over the run by at
-/// least minimum_share.  A computer whose speed drifts a little over a
-/// long run makes trends significant that change nothing that matters.
-[[nodiscard]] inline auto unsettled(const trend& _trend) -> bool {
+/// How a point's samples in one stage of a run differ from those in the
+/// stage before: the z of Mann and Whitney's test, counting ties as
+/// half, and the change of the median relative to the median of both.
+/// Both stages must have samples.
+[[nodiscard]] inline auto shift_of(std::span<const double> before,
+                                   std::span<const double> after) -> trend {
+  assert(not before.empty() and not after.empty());
+  auto score = 0.0;
+  for (const auto a : before) {
+    for (const auto b : after) {
+      score += b > a ? 1.0 : b == a ? 0.5 : 0.0;
+    }
+  }
+  const auto first = static_cast<double>(before.size());
+  const auto second = static_cast<double>(after.size());
+  const auto mean = first * second / 2.0;
+  const auto variance = first * second * (first + second + 1.0) / 12.0;
+  auto both = std::vector<double>(before.begin(), before.end());
+  both.insert(both.end(), after.begin(), after.end());
+  return trend{.z = (score - mean) / std::sqrt(variance),
+               .change = (median(after) - median(before)) /
+                         median(std::span<const double>{both})};
+}
+
+/// Whether a point's samples did not settle: they trend, or shift
+/// between stages, significant at significance_level divided among the
+/// compared trends and shifts of a test on both sides, and changed by
+/// at least minimum_share.  A test of 513 points, each compared at
+/// 0.001, would find a trend by chance in about every other run.  A
+/// computer whose speed drifts a little over a long run makes trends
+/// significant that change nothing that matters.
+[[nodiscard]] inline auto unsettled(const trend& _trend, std::size_t compared)
+    -> bool {
+  assert(compared >= 1);
   return std::erfc(std::abs(_trend.z) / std::numbers::sqrt2) <
-             significance_level and
+             significance_level / static_cast<double>(compared) and
          std::abs(_trend.change) >= minimum_share;
 }
 
@@ -1325,39 +1357,41 @@ inline constexpr auto decision_power = 0.9;
   return true;
 }
 
-/// The levels of a one-size measurement: ranges of sizes over which the
-/// cost of a unit of work, the value over the expected complexity,
-/// stays level, and the sizes whose values stand apart from their level.
-struct levels {
-  /// The index of the first point of each level, the first 0.
+/// The segments of a one-size measurement, as in segmented regression:
+/// ranges of sizes, between change points, over which the cost of a
+/// unit of work, the value over the expected complexity, stays
+/// constant, and the sizes whose values stand apart from their
+/// segment.
+struct segments {
+  /// The index of the first point of each segment, the first 0.
   std::vector<std::size_t> starts{};
   /// The indices of the points left out as anomalies.
   std::vector<std::size_t> anomalies{};
-  /// The value of its level's fit at each point, or 0 in a level too
-  /// short to fit.
+  /// The value of its segment's fit at each point, or 0 in a segment
+  /// too short to fit.
   std::vector<double> fitted{};
 };
 
-/// Finds the levels of values measured at one-size points in increasing
-/// order.  A step splits a range in two where fitting the terms of
-/// model_of to each part apart reduces the squares significantly, by
-/// reduction_probability at level_of the number of places tried, and
-/// the two fits differ by at least minimum_share at the step.  The
-/// parts are split again until no step counts, and each part needs two
-/// points more than the fitted terms.  Then a point whose value differs
-/// from its level's fit by at least minimum_share, significantly at
-/// level_of the number of points, is an anomaly, unless more than a
-/// quarter of its level's points are.  Anomalies stay in the fits: they
-/// are only reported.
-[[nodiscard]] inline auto levels_of(
+/// Finds the segments of values measured at one-size points in
+/// increasing order.  A change point splits a range in two where
+/// fitting the terms of model_of to each part apart reduces the squares
+/// significantly, by reduction_probability at level_of the number of
+/// places tried, and the two fits differ by at least minimum_share at
+/// the change point.  The parts are split again until no change point
+/// counts, and each part needs two points more than the fitted terms.
+/// Then a point whose value differs from its segment's fit by at least
+/// minimum_share, significantly at level_of the number of points, is an
+/// anomaly, unless more than a quarter of its segment's points are.
+/// Anomalies stay in the fits: they are only reported.
+[[nodiscard]] inline auto segments_of(
     const std::vector<std::vector<double>>& points,
     std::span<const double> values, const std::vector<term>& expected,
-    const noise& _noise = {}) -> levels {
+    const noise& _noise = {}) -> segments {
   assert(not points.empty() and points.size() == values.size());
   assert(points.front().size() == 1);
   const auto _model = model_of(expected, 1);
   const auto fitted = _model.fitted.size();
-  const auto smallest_part = fitted + 2;
+  const auto shortest_segment = fitted + 2;
 
   const auto fit_of = [&](std::span<const std::size_t> indices) {
     auto part = std::vector<std::vector<double>>{};
@@ -1396,27 +1430,27 @@ struct levels {
   while (not ranges.empty()) {
     const auto [begin, end] = ranges.back();
     ranges.pop_back();
-    if (end - begin < 2 * smallest_part) {
+    if (end - begin < 2 * shortest_segment) {
       continue;
     }
     const auto whole = range_fit_of(begin, end);
-    const auto tried = end - begin - 2 * smallest_part + 1;
+    const auto tried = end - begin - 2 * shortest_segment + 1;
     auto best = std::optional<std::size_t>{};
     auto best_reduction = 0.0;
-    for (auto split = begin + smallest_part; split + smallest_part <= end;
+    for (auto split = begin + shortest_segment; split + shortest_segment <= end;
          ++split) {
       const auto left = range_fit_of(begin, split);
       const auto right = range_fit_of(split, end);
-      // The step lies between the last size of the left part and the
-      // first of the right, at their geometric mean.
-      const auto at_step =
+      // The change point lies between the last size of the left part and
+      // the first of the right, at their geometric mean.
+      const auto change_point =
           std::sqrt(points[split - 1].front() * points[split].front());
-      const auto left_value = value_of(left, at_step);
-      const auto right_value = value_of(right, at_step);
-      const auto step = std::abs(right_value - left_value) /
-                        std::min(std::abs(left_value), std::abs(right_value));
+      const auto left_value = value_of(left, change_point);
+      const auto right_value = value_of(right, change_point);
+      const auto change = std::abs(right_value - left_value) /
+                          std::min(std::abs(left_value), std::abs(right_value));
       const auto reduction = whole.squares - left.squares - right.squares;
-      if (step >= minimum_share and reduction > best_reduction) {
+      if (change >= minimum_share and reduction > best_reduction) {
         best = split;
         best_reduction = reduction;
       }
@@ -1431,14 +1465,14 @@ struct levels {
   std::ranges::sort(starts);
 
   auto result =
-      levels{.starts = starts, .fitted = std::vector<double>(points.size())};
+      segments{.starts = starts, .fitted = std::vector<double>(points.size())};
   for (auto k = std::size_t{0}; k != starts.size(); ++k) {
     const auto end = k + 1 == starts.size() ? points.size() : starts[k + 1];
-    if (end - starts[k] >= smallest_part) {
-      const auto level_fit = range_fit_of(starts[k], end);
+    if (end - starts[k] >= shortest_segment) {
+      const auto segment_fit = range_fit_of(starts[k], end);
       auto found = std::vector<std::size_t>{};
       for (auto i = starts[k]; i != end; ++i) {
-        result.fitted[i] = value_of(level_fit, points[i].front());
+        result.fitted[i] = value_of(segment_fit, points[i].front());
         const auto relative = (values[i] - result.fitted[i]) / result.fitted[i];
         if (std::abs(relative) >= minimum_share and
             std::abs(relative) / deviation > threshold) {
@@ -1472,30 +1506,320 @@ struct levels {
 
 }  // namespace complexity
 
-/// The limits within which a scaling test chooses its sizes, one value
-/// for each size of a computation but the budget.  Each size grows by
-/// size_step from its smallest, default_smallest_size when none is
-/// given, up to its largest, while the predicted time of the test stays
-/// within the budget.
+/// The limits within which a scaling test chooses its input sizes, one
+/// value for each input size of a computation but the test duration.
+/// Each input size grows by next_size from its min_input_size,
+/// default_min_input_size when none is given, up to its max_input_size,
+/// while the predicted time of the test, building its data included,
+/// stays within max_test_duration, and the bytes of its records within
+/// the memory limit.  An input size is N, the number of records, as in
+/// the external-memory model of Aggarwal and Vitter.
 struct limits {
-  std::vector<std::size_t> smallest{};
-  std::vector<std::size_t> largest{};
-  std::chrono::nanoseconds budget = std::chrono::seconds{30};
-  /// The bytes of one element of each size, if the test gives them, so
-  /// that levels are reported in bytes as well as sizes.
-  std::vector<std::size_t> element_bytes{};
+  std::vector<std::size_t> min_input_size{};
+  std::vector<std::size_t> max_input_size{};
+  std::chrono::nanoseconds max_test_duration = std::chrono::minutes{3};
+  /// The bytes of one record of each input size, if the test gives
+  /// them, so that segments are reported in bytes as well as N and the
+  /// memory limit applies to the test.
+  std::vector<std::size_t> record_bytes{};
 };
 
 /// The size a scaling test starts from when its limits give none.
-inline constexpr auto default_smallest_size = std::size_t{16};
+inline constexpr auto default_min_input_size = std::size_t{16};
 
-/// The ratio between successive sizes of a scaling test.  For a 10%
-/// N log N term against N at 1% noise, the check needs 15 sizes from 16
-/// to 262144 at a ratio of 2, and 24 from 16 to 46341 at the square root
-/// of 2, which measures about a third as much.  Finer ratios measure less
-/// still, but rely more on the noise of neighbouring sizes being
-/// independent, which effects of small sizes and caches are not.
-inline constexpr auto size_step = std::numbers::sqrt2;
+/// The sizes in an octave at size n are sizes_per_octave_scale over
+/// log2 n, but at least fewest_sizes_per_octave: 16 at 16, 8 at 256 and
+/// 4 from 65536.  Small sizes, which cost little, show effects of
+/// small sizes and of where a size falls in its octave, such as binary
+/// search, which on an Apple M1 Max took 4.3 ns at 29 to 32 elements
+/// and 11 ns at 38 to 43.  A fixed ratio falls at the same places in
+/// every octave: the square root of 2 at two.
+inline constexpr auto sizes_per_octave_scale = 64.0;
+inline constexpr auto fewest_sizes_per_octave = 4.0;
+
+/// The size after n: n times 2 to the power of one over the sizes in an
+/// octave at n, rounded up, and at least n + 1.  The margin keeps sizes
+/// that are whole within rounding from rising by 1.
+[[nodiscard]] inline auto next_size(std::size_t n) -> std::size_t {
+  if (n < 2) {
+    return n + 1;
+  }
+  const auto size = static_cast<double>(n);
+  const auto per_octave = std::max(fewest_sizes_per_octave,
+                                   sizes_per_octave_scale / std::log2(size));
+  const auto next =
+      std::ceil(size * std::exp2(1.0 / per_octave) * (1.0 - 1e-12));
+  constexpr auto largest = std::numeric_limits<std::size_t>::max();
+  if (next >= static_cast<double>(largest)) {
+    return largest;
+  }
+  return std::max(n + 1, static_cast<std::size_t>(next));
+}
+
+/// The bytes that the records of a scaling test's points may take at
+/// once, if limited: those --benchmark-max-memory-bytes gives.  Without
+/// it, the max_input_size of the test is its limit.  The test system
+/// chooses it, knowing the computer and how many tests it runs at once.
+[[nodiscard]] inline auto memory_limit() -> std::optional<std::size_t> {
+  if (detail::cfg::benchmark_max_memory_bytes == 0) {
+    return std::nullopt;
+  }
+  return detail::cfg::benchmark_max_memory_bytes;
+}
+
+/// The time a scaling test may take: its max_test_duration, or the seconds
+/// --benchmark-max-test-duration gives if fewer.
+[[nodiscard]] inline auto time_limit(
+    std::chrono::nanoseconds _max_test_duration) -> std::chrono::nanoseconds {
+  if (detail::cfg::benchmark_max_test_duration == 0) {
+    return _max_test_duration;
+  }
+  return std::min(_max_test_duration,
+                  std::chrono::nanoseconds{std::chrono::seconds{
+                      detail::cfg::benchmark_max_test_duration}});
+}
+
+/// The bytes of the records of a point, if the limits give the bytes of
+/// a record of each input size: each N times its record_bytes, summed.
+/// The memory of the computation besides its records, such as the
+/// allocator's, the nodes' and the inputs', is not counted.
+[[nodiscard]] inline auto record_memory(
+    const std::vector<std::size_t>& _point,
+    const std::vector<std::size_t>& _record_bytes) -> std::optional<double> {
+  if (_record_bytes.empty()) {
+    return std::nullopt;
+  }
+  auto bytes = 0.0;
+  for (auto k = std::size_t{0};
+       k != std::min(_point.size(), _record_bytes.size()); ++k) {
+    bytes +=
+        static_cast<double>(_point[k]) * static_cast<double>(_record_bytes[k]);
+  }
+  return bytes;
+}
+
+/// The numbers in a list such as 131072,16777216, if it is one.
+[[nodiscard]] inline auto byte_counts(std::string_view _list)
+    -> std::optional<std::vector<std::size_t>> {
+  auto result = std::vector<std::size_t>{};
+  while (not _list.empty()) {
+    auto value = std::size_t{};
+    const auto [end, error] =
+        std::from_chars(_list.data(), _list.data() + _list.size(), value);
+    if (error != std::errc{} or value == 0) {
+      return std::nullopt;
+    }
+    result.push_back(value);
+    _list.remove_prefix(static_cast<std::size_t>(end - _list.data()));
+    if (not _list.empty()) {
+      if (_list.front() != ',' or _list.size() == 1) {
+        return std::nullopt;
+      }
+      _list.remove_prefix(1);
+    }
+  }
+  return result;
+}
+
+/// A level of the memory hierarchy as the external-memory model of
+/// Aggarwal and Vitter sees it: the size of its memory and of the block
+/// it moves, in bytes.  A cache's block is its line, and a translation
+/// lookaside buffer's a page, with its entries' pages as its memory.
+struct memory_level {
+  std::size_t memory_bytes{};
+  std::size_t block_bytes{};
+};
+
+/// The levels --benchmark-cache-size-bytes and
+/// --benchmark-cache-line-bytes give, one value in each list for each
+/// level, the fastest first: none without them, and none if the lists
+/// cannot be read or differ in length.  The test system gives them,
+/// since standard C++ does not tell them.
+[[nodiscard]] inline auto memory_levels()
+    -> std::optional<std::vector<memory_level>> {
+  const auto memories = byte_counts(detail::cfg::benchmark_cache_size_bytes);
+  const auto blocks = byte_counts(detail::cfg::benchmark_cache_line_bytes);
+  if (not memories or not blocks or memories->size() != blocks->size()) {
+    return std::nullopt;
+  }
+  auto result = std::vector<memory_level>{};
+  for (auto k = std::size_t{0}; k != memories->size(); ++k) {
+    result.push_back(
+        {.memory_bytes = (*memories)[k], .block_bytes = (*blocks)[k]});
+  }
+  return result;
+}
+
+/// M and B of a level in records of _record_bytes: the records its
+/// memory holds and the records a block moves, at least 1.
+struct memory_level_records {
+  double M{};
+  double B{};
+};
+
+[[nodiscard]] inline auto in_records(const memory_level& _level,
+                                     std::size_t _record_bytes)
+    -> memory_level_records {
+  const auto record = static_cast<double>(_record_bytes);
+  return {.M = static_cast<double>(_level.memory_bytes) / record,
+          .B = std::max(1.0, static_cast<double>(_level.block_bytes) / record)};
+}
+
+/// Inputs for scaling tests, made before anything is timed, named after
+/// the models of average-case analysis whose theory a test checks.
+namespace ub::inputs {
+
+/// The seed of the inputs' random numbers: --rng-seed when given, and
+/// otherwise one from the clock, the same for the whole run.  Scaling
+/// tests report it, so that a run can be repeated.
+[[nodiscard]] inline auto seed() -> std::uint64_t {
+  static const auto from_clock = static_cast<std::uint64_t>(
+      std::chrono::system_clock::now().time_since_epoch().count());
+  return detail::cfg::rnd_seed != 0 ? detail::cfg::rnd_seed : from_clock;
+}
+
+/// A random number engine seeded with seed().  Inputs drawn from one
+/// engine are independent of each other, and inputs drawn from two
+/// engines are the same.
+[[nodiscard]] inline auto random_engine() -> std::mt19937_64 {
+  return std::mt19937_64{seed()};
+}
+
+/// The fewest inputs a test draws, so that the branch predictor cannot
+/// learn their order: repeating one order of 16 to 1024 keys let
+/// std::map::find take 2.5 to 6.5 ns on an Apple M1 Max, against 10.5 to
+/// 33.5 ns over 2^20 searches, and rearranging the same order every call
+/// let libstdc++'s std::ranges::sort take 0.66 ns per n log n step up to
+/// n = 1024 and 2.35 ns from 4096.  The most inputs a test draws, so
+/// that they take less memory than the data they are for.
+inline constexpr auto minimum_inputs = std::size_t{1} << 20;
+inline constexpr auto maximum_inputs = std::size_t{1} << 26;
+
+/// The inputs for size n: n, but at least minimum_inputs and at most
+/// maximum_inputs.
+[[nodiscard]] constexpr auto input_count(std::size_t n) -> std::size_t {
+  return std::clamp(n, minimum_inputs, maximum_inputs);
+}
+
+/// Inputs taken in turn and repeated, so that a timed call only reads
+/// the next one.
+template <class T>
+class input_cycle {
+ public:
+  explicit input_cycle(std::vector<T> values) : values_(std::move(values)) {
+    assert(not values_.empty());
+  }
+
+  auto next() -> const T& {
+    const auto& value = values_[next_];
+    next_ = (next_ + 1) % values_.size();
+    return value;
+  }
+
+  [[nodiscard]] auto size() const -> std::size_t { return values_.size(); }
+
+ private:
+  std::vector<T> values_;
+  std::size_t next_{};
+};
+
+/// Successful searches of the keys 0 to n - 1, each key equally likely
+/// (Knuth, The Art of Computer Programming, volume 3, 6.2.1): every key
+/// once in each pass, in a new random order for each pass, input_count(n)
+/// of them.  Of more than maximum_inputs keys, the searches reach
+/// maximum_inputs of them.
+[[nodiscard]] inline auto successful_searches(std::size_t n,
+                                              std::mt19937_64& engine)
+    -> input_cycle<std::size_t> {
+  assert(n >= 1);
+  auto pass = std::vector<std::size_t>(n);
+  std::iota(pass.begin(), pass.end(), std::size_t{0});
+  const auto count = input_count(n);
+  auto result = std::vector<std::size_t>{};
+  result.reserve(count);
+  while (result.size() != count) {
+    std::ranges::shuffle(pass, engine);
+    const auto taken = std::min(n, count - result.size());
+    std::ranges::copy_n(pass.begin(), static_cast<std::ptrdiff_t>(taken),
+                        std::back_inserter(result));
+  }
+  return input_cycle<std::size_t>{std::move(result)};
+}
+
+/// input_count(n) uniform deviates over every value of T (Knuth, The Art
+/// of Computer Programming, volume 2, 3.4.1).
+template <std::integral T>
+[[nodiscard]] auto uniform_deviates(std::size_t n, std::mt19937_64& engine)
+    -> input_cycle<T> {
+  auto distribution = std::uniform_int_distribution<T>{
+      std::numeric_limits<T>::min(), std::numeric_limits<T>::max()};
+  auto result = std::vector<T>(input_count(n));
+  std::ranges::generate(result, [&] { return distribution(engine); });
+  return input_cycle<T>{std::move(result)};
+}
+
+/// The order statistics of n uniform deviates over every value of T: the
+/// deviates, sorted.
+template <std::integral T>
+[[nodiscard]] auto uniform_order_statistics(std::size_t n,
+                                            std::mt19937_64& engine)
+    -> std::vector<T> {
+  auto distribution = std::uniform_int_distribution<T>{
+      std::numeric_limits<T>::min(), std::numeric_limits<T>::max()};
+  auto result = std::vector<T>(n);
+  std::ranges::generate(result, [&] { return distribution(engine); });
+  std::ranges::sort(result);
+  return result;
+}
+
+/// Random permutations of 0 to n - 1, each equally likely, the random
+/// permutation model of average-case analysis (Sedgewick and Flajolet,
+/// An Introduction to the Analysis of Algorithms, chapter 7): at least
+/// minimum_inputs values in all, and at least one permutation.  next()
+/// copies the next permutation into a buffer allocated beforehand, so
+/// that a timed call only copies.
+template <std::integral T = int>
+class random_permutations {
+ public:
+  random_permutations(std::size_t n, std::mt19937_64& engine)
+      : permutations_((minimum_inputs + n - 1) / n), work_(n) {
+    assert(n >= 1);
+    auto identity = std::vector<T>(n);
+    std::iota(identity.begin(), identity.end(), T{0});
+    for (auto& permutation : permutations_) {
+      permutation = identity;
+      std::ranges::shuffle(permutation, engine);
+    }
+  }
+
+  auto next() -> std::vector<T>& {
+    std::ranges::copy(permutations_[next_], work_.begin());
+    next_ = (next_ + 1) % permutations_.size();
+    return work_;
+  }
+
+ private:
+  std::vector<std::vector<T>> permutations_;
+  std::vector<T> work_;
+  std::size_t next_{};
+};
+
+/// f in a steady state (Georges, Buytaert and Eeckhout, Statistically
+/// rigorous Java performance evaluation, 2007): f after calls calls, its
+/// results kept, before anything is timed.  Searches of every key once
+/// each reach the whole container: without, samples of 1024 searches of
+/// 4194304 keys fell from 1482 ns to 56 ns over the run on an Apple M1
+/// Max.
+template <class F>
+[[nodiscard]] auto steady_state(F f, std::size_t calls) -> F {
+  auto keeper = result_keeper<std::invoke_result_t<F&>>{};
+  for (auto i = std::size_t{0}; i != calls; ++i) {
+    keeper.keep(f);
+  }
+  return f;
+}
+
+}  // namespace ub::inputs
 
 /// The file a test's measurements go to: its name with every character
 /// other than a letter, a digit, '.', '_' or '-' replaced by '_', and
@@ -1662,9 +1986,10 @@ struct scaling {
 
   template <class F>
   void operator=(F f) const {
-    assert(not limits.largest.empty() and limits.largest.size() <= 4);
-    assert(limits.smallest.empty() or
-           limits.smallest.size() == limits.largest.size());
+    assert(not limits.max_input_size.empty() and
+           limits.max_input_size.size() <= 4);
+    assert(limits.min_input_size.empty() or
+           limits.min_input_size.size() == limits.max_input_size.size());
     auto registered = detail::test{to_string(kind), name};
     registered.tag = tag;
     registered = [f, self = *this] { self.run(f); };
@@ -1684,7 +2009,7 @@ struct scaling {
   /// its last size if it has fewer.  With the others fixed together, a
   /// product of sizes is a multiple of the products of fewer of them; the
   /// diagonal, where all grow at once, tells them apart.
-  [[nodiscard]] static auto points(
+  [[nodiscard]] static auto design_points(
       const std::vector<std::vector<std::size_t>>& sizes)
       -> std::vector<std::vector<std::size_t>> {
     auto result = std::vector<std::vector<std::size_t>>{};
@@ -1725,27 +2050,22 @@ struct scaling {
   }
 
   /// The lists of sizes after some steps: each size from its smallest,
-  /// growing by size_step, rounded up, up to its largest.  Sizes that
-  /// round up to one already in the list are left out.
+  /// by next_size, up to its largest.
   [[nodiscard]] auto sizes_after(std::size_t steps) const
       -> std::vector<std::vector<std::size_t>> {
     auto result = std::vector<std::vector<std::size_t>>{};
-    for (auto i = std::size_t{0}; i != limits.largest.size(); ++i) {
-      const auto smallest =
-          limits.smallest.empty() ? default_smallest_size : limits.smallest[i];
-      assert(smallest >= 1 and smallest <= limits.largest[i]);
+    for (auto i = std::size_t{0}; i != limits.max_input_size.size(); ++i) {
+      const auto smallest = limits.min_input_size.empty()
+                                ? default_min_input_size
+                                : limits.min_input_size[i];
+      assert(smallest >= 1 and smallest <= limits.max_input_size[i]);
       auto& list = result.emplace_back();
-      for (auto k = std::size_t{0}; k <= steps; ++k) {
-        // The margin keeps sizes that are whole within rounding, such as
-        // 64 times the square of size_step, from rising by 1.
-        const auto size = static_cast<std::size_t>(std::ceil(
-            static_cast<double>(smallest) *
-            std::pow(size_step, static_cast<double>(k)) * (1.0 - 1e-12)));
-        if (size > limits.largest[i]) {
+      for (auto size = smallest;
+           size <= limits.max_input_size[i] and list.size() <= steps;
+           size = next_size(size)) {
+        list.push_back(size);
+        if (size == std::numeric_limits<std::size_t>::max()) {
           break;
-        }
-        if (list.empty() or size != list.back()) {
-          list.push_back(size);
         }
       }
     }
@@ -1791,11 +2111,11 @@ struct scaling {
     line << ")";
   }
 
-  /// A size, with the bytes of its elements where the limits give them.
+  /// An N, with the bytes of its records where the limits give them.
   [[nodiscard]] auto size_text(std::size_t size) const -> std::string {
     auto text = std::to_string(size);
-    if (not limits.element_bytes.empty()) {
-      auto bytes = static_cast<double>(size * limits.element_bytes.front());
+    if (not limits.record_bytes.empty()) {
+      auto bytes = static_cast<double>(size * limits.record_bytes.front());
       auto unit = std::string_view{"B"};
       for (const auto next : {"KiB", "MiB", "GiB"}) {
         if (bytes < 1024.0) {
@@ -1815,8 +2135,8 @@ struct scaling {
 
   /// Checks values measured at points, logs what was found and returns
   /// whether the bound holds.  With one size, the check runs within each
-  /// level of complexity::levels_of that could decide it, anomalies
-  /// included, and the bound holds when it holds in every such level.
+  /// segment of complexity::segments_of that could decide it, anomalies
+  /// included, and the bound holds when it holds in every such segment.
   [[nodiscard]] auto decide(std::string_view quantity,
                             const std::vector<std::vector<std::size_t>>& at,
                             const std::vector<std::vector<double>>& samples,
@@ -1827,37 +2147,37 @@ struct scaling {
     line << ", " << quantity << ' ';
     line.precision(2);
     const auto points = real_points(at);
-    if (limits.largest.size() != 1) {
+    if (limits.max_input_size.size() != 1) {
       const auto found = complexity::check(points, values, expected, _noise);
       report(found, line);
       write_table(quantity, at, samples, values, {}, table);
       return passes(found);
     }
 
-    const auto found_levels =
-        complexity::levels_of(points, values, expected, _noise);
-    const auto& starts = found_levels.starts;
-    const auto& anomalies = found_levels.anomalies;
-    line << starts.size() << (starts.size() == 1 ? " level" : " levels");
+    const auto found_segments =
+        complexity::segments_of(points, values, expected, _noise);
+    const auto& starts = found_segments.starts;
+    const auto& anomalies = found_segments.anomalies;
+    line << starts.size() << (starts.size() == 1 ? " segment" : " segments");
     auto passed = true;
     auto decided = false;
     for (auto k = std::size_t{0}; k != starts.size(); ++k) {
       const auto begin = starts[k];
       const auto end = k + 1 == starts.size() ? at.size() : starts[k + 1];
-      auto level_points = std::vector<std::vector<double>>{};
-      auto level_values = std::vector<double>{};
+      auto segment_points = std::vector<std::vector<double>>{};
+      auto segment_values = std::vector<double>{};
       for (auto i = begin; i != end; ++i) {
-        level_points.push_back(points[i]);
-        level_values.push_back(values[i]);
+        segment_points.push_back(points[i]);
+        segment_values.push_back(values[i]);
       }
       line << " [" << size_text(at[begin].front()) << " to "
            << size_text(at[end - 1].front()) << ": ";
-      if (not complexity::decidable(level_points, expected)) {
+      if (not complexity::decidable(segment_points, expected)) {
         line << "too narrow to decide]";
         continue;
       }
       const auto found =
-          complexity::check(level_points, level_values, expected, _noise);
+          complexity::check(segment_points, segment_values, expected, _noise);
       report(found, line);
       line << "]";
       decided = true;
@@ -1875,32 +2195,33 @@ struct scaling {
     }
     line << ", slope " << complexity::slope(sizes, values);
     if (not decided) {
-      line << ", no level can decide";
+      line << ", no segment can decide";
     }
-    write_table(quantity, at, samples, values, found_levels, table);
+    write_table(quantity, at, samples, values, found_segments, table);
     return decided and passed;
   }
 
   /// Writes a row for each point: its sizes, with bytes when the limits
   /// give them, the samples, their minimum and median, and the deviation
   /// of the samples relative to the median, as 1.4826 median absolute
-  /// deviations.  With levels, the row adds the point's level, counted
-  /// from 1, the value of the level's fit and the residual relative to
+  /// deviations.  With segments, the row adds the point's segment,
+  /// counted from 1, the value of the segment's fit and the residual
+  /// relative to
   /// it, and marks an anomaly.
   void write_table(std::string_view quantity,
                    const std::vector<std::vector<std::size_t>>& at,
                    const std::vector<std::vector<double>>& samples,
                    std::span<const double> values,
-                   const std::optional<complexity::levels>& found_levels,
+                   const std::optional<complexity::segments>& found_segments,
                    std::ostringstream& table) const {
     table << quantity << ":\n";
     table << (at.front().size() == 1 ? "size" : "sizes")
           << "\tsamples\tminimum\tmedian\tdeviation";
-    if (found_levels) {
-      table << "\tlevel\tfitted\tresidual\tanomaly";
+    if (found_segments) {
+      table << "\tsegment\tfitted\tresidual\tanomaly";
     }
     table << '\n';
-    auto level = std::size_t{0};
+    auto segment = std::size_t{0};
     for (auto i = std::size_t{0}; i != at.size(); ++i) {
       for (auto j = std::size_t{0}; j != at[i].size(); ++j) {
         table << (j == 0 ? "" : " ")
@@ -1920,13 +2241,13 @@ struct scaling {
       table.precision(1);
       table << 148.26 * median(std::span<const double>{deviations}) / values[i]
             << '%';
-      if (found_levels) {
-        const auto& starts = found_levels->starts;
-        if (level + 1 != starts.size() and i == starts[level + 1]) {
-          ++level;
+      if (found_segments) {
+        const auto& starts = found_segments->starts;
+        if (segment + 1 != starts.size() and i == starts[segment + 1]) {
+          ++segment;
         }
-        const auto fitted = found_levels->fitted[i];
-        table << '\t' << level + 1 << '\t';
+        const auto fitted = found_segments->fitted[i];
+        table << '\t' << segment + 1 << '\t';
         if (fitted == 0.0) {
           table << "-\t-";
         } else {
@@ -1938,8 +2259,8 @@ struct scaling {
           table << 100.0 * (values[i] / fitted - 1.0) << '%';
         }
         table << '\t'
-              << (std::ranges::find(found_levels->anomalies, i) ==
-                          found_levels->anomalies.end()
+              << (std::ranges::find(found_segments->anomalies, i) ==
+                          found_segments->anomalies.end()
                       ? ""
                       : "yes");
       }
@@ -1961,16 +2282,50 @@ struct scaling {
         return call(f, point, std::make_index_sequence<4>{});
       }
     };
-    using measured = decltype(prepare(limits.largest));
+    using measured = decltype(prepare(limits.max_input_size));
+    const auto levels = memory_levels();
+    if (not levels) {
+      const auto message =
+          std::string{name} +
+          ": --benchmark-cache-size-bytes and --benchmark-cache-line-bytes "
+          "need one positive number of bytes for each level, separated by "
+          "commas\n";
+      log << message;
+      expect(false) << message;
+      return;
+    }
 
-    // The sizes grow to their largest while the predicted time of the
-    // test stays within the budget.  A call is timed at the largest point
-    // of each step, its result kept so that the call is not left out, and
-    // the time of a call at every point of the next step is predicted
-    // from it by the expected terms.  The check then decides on every
-    // size measured, if the sizes could decide it.
-    const auto time_of_call = [&](const std::vector<std::size_t>& point) {
+    // The sizes grow to their max_input_size while the predicted time of
+    // the test, building its data included, stays within its duration
+    // and the records of its largest point within the memory limit.  The
+    // largest point of each step is built and a call of it timed, its
+    // result kept so that the call is not left out.  The time of a call
+    // at every point of the next step is predicted from it by the
+    // expected terms, and the time to build in proportion to the
+    // product of the sizes.  The check then decides on every size
+    // measured, if the sizes could decide it.
+    struct calibration {
+      duration call{};
+      duration build{};
+    };
+    const auto memory = memory_limit();
+    const auto fits = [&](const std::vector<std::size_t>& point, double held) {
+      const auto bytes = record_memory(point, limits.record_bytes);
+      return not memory or not bytes or
+             held + *bytes <= static_cast<double>(*memory);
+    };
+    const auto product = [](const std::vector<std::size_t>& point) {
+      auto result = 1.0;
+      for (const auto size : point) {
+        result *= static_cast<double>(size);
+      }
+      return result;
+    };
+    const auto calibrate = [&](const std::vector<std::size_t>& point) {
+      const auto built_at = std::chrono::steady_clock::now();
       auto measured_function = prepare(point);
+      auto result =
+          calibration{.build = std::chrono::steady_clock::now() - built_at};
       auto keeper = result_keeper<std::invoke_result_t<measured&>>{};
       keeper.keep(measured_function);
       auto calls = 0.0;
@@ -1981,7 +2336,8 @@ struct scaling {
         calls += 1.0;
         elapsed = std::chrono::steady_clock::now() - start;
       } while (elapsed < options.minimum_sample_time);
-      return duration{elapsed} / calls;
+      result.call = duration{elapsed} / calls;
+      return result;
     };
     auto first = std::vector<double>{};
     for (const auto& list : sizes_after(0)) {
@@ -1997,9 +2353,10 @@ struct scaling {
       return result;
     };
     // A point takes about samples samples, each timed and then counted,
-    // and as much again to calibrate.
+    // and as much again to calibrate.  About half the points are sampled
+    // in two stages.
     const auto time_of_point = [&](duration call) {
-      return static_cast<double>(2 * options.samples + 2) *
+      return 1.5 * static_cast<double>(2 * options.samples + 2) *
              std::max(call, duration{options.minimum_sample_time});
     };
     const auto largest_of =
@@ -2012,67 +2369,131 @@ struct scaling {
         };
     auto sizes = sizes_after(0);
     auto reference = largest_of(sizes);
-    auto reference_time = time_of_call(reference);
+    auto measured_reference = calibrate(reference);
+    auto stopped_by = std::string_view{"max input size"};
     for (auto steps = std::size_t{1};; ++steps) {
       const auto next = sizes_after(steps);
       if (next == sizes) {
         break;
       }
-      auto predicted = duration{};
-      for (const auto& point : points(next)) {
-        predicted +=
-            time_of_point(reference_time * (growth(point) / growth(reference)));
+      const auto scale = [&](const std::vector<std::size_t>& point) {
+        return product(point) / product(reference);
+      };
+      if (not fits(largest_of(next), 0.0)) {
+        stopped_by = "memory";
+        break;
       }
-      if (predicted > limits.budget) {
+      auto predicted = duration{};
+      for (const auto& point : design_points(next)) {
+        predicted += time_of_point(measured_reference.call *
+                                   (growth(point) / growth(reference))) +
+                     duration{measured_reference.build} * scale(point);
+      }
+      if (predicted > time_limit(limits.max_test_duration)) {
+        stopped_by = "max test duration";
         break;
       }
       sizes = next;
       reference = largest_of(sizes);
-      reference_time = time_of_call(reference);
+      measured_reference = calibrate(reference);
     }
-    const auto at = points(sizes);
+    const auto at = design_points(sizes);
     if (not complexity::decidable(real_points(at), expected)) {
       auto line = std::ostringstream{};
       line << name << ": cannot decide within the limits, up to";
       for (const auto& list : sizes) {
         line << ' ' << list.back();
       }
+      line << ", stopped by the " << stopped_by;
       log << line.str() + "\n";
       expect(false) << line.str();
       return;
     }
 
-    // The samples of all points are interleaved, so that a slow period of
+    // The points are measured in stages, in order of the product of their
+    // sizes.  A stage holds the points within a factor of 2 of its first
+    // whose records together stay within the memory limit, and samples them
+    // in rounds of one sample of every point, so that a slow period of
     // the computer slows every point a little rather than one point
-    // entirely, and each point's minimum still comes from a fast period.
-    auto samplers = std::vector<sampler<measured>>{};
+    // entirely.  The next stage keeps the points of the top half of the
+    // factor, which are sampled in both, and frees the others, so that
+    // a stage that ran slower shows as a shift between them.
+    auto order = std::vector<std::size_t>(at.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, {},
+                             [&](std::size_t i) { return product(at[i]); });
+    auto samplers = std::vector<std::optional<sampler<measured>>>(at.size());
     auto results = std::vector<measurement>(at.size());
-    for (auto i = std::size_t{0}; i != at.size(); ++i) {
-      samplers.emplace_back(prepare(at[i]), options);
-      results[i].iterations_per_sample = samplers.back().iterations();
-    }
-    // Each point's minimum when it last dropped by more than
-    // settled_improvement, and the round it did.
-    auto settled_minimum =
-        std::vector<double>(at.size(), std::numeric_limits<double>::infinity());
-    auto last_drop = std::vector<std::size_t>(at.size());
-    for (auto round = std::size_t{0}; round != options.maximum_samples;
-         ++round) {
-      for (auto i = std::size_t{0}; i != at.size(); ++i) {
-        samplers[i].take(results[i]);
-        const auto time = results[i].times.back().count();
-        if (time < settled_minimum[i] * (1.0 - options.settled_improvement)) {
-          settled_minimum[i] = time;
-          last_drop[i] = round;
+    auto point_bytes = std::vector<double>(at.size());
+    // The sample with which each stage of a point began.
+    auto stage_starts = std::vector<std::vector<std::size_t>>(at.size());
+    auto held = 0.0;
+    const auto release = [&](std::size_t i) {
+      samplers[i].reset();
+      held -= point_bytes[i];
+    };
+    auto begin = std::size_t{0};
+    auto next = std::size_t{0};
+    while (next != order.size()) {
+      const auto kept = next;
+      while (next != order.size()) {
+        const auto i = order[next];
+        if (next != kept and product(at[i]) > 2.0 * product(at[order[begin]])) {
+          break;
+        }
+        if (next != kept and not fits(at[i], held)) {
+          break;
+        }
+        // Every stage measures at least one new point: the points kept go
+        // first if it does not fit with them.
+        while (begin != kept and not fits(at[i], held)) {
+          release(order[begin]);
+          ++begin;
+        }
+        samplers[i].emplace(prepare(at[i]), options);
+        point_bytes[i] =
+            record_memory(at[i], limits.record_bytes).value_or(0.0);
+        held += point_bytes[i];
+        results[i].iterations_per_sample = samplers[i]->iterations();
+        ++next;
+      }
+      for (auto k = begin; k != next; ++k) {
+        stage_starts[order[k]].push_back(results[order[k]].times.size());
+      }
+      // Each point's minimum in this stage when it last dropped by more
+      // than settled_improvement, and the round it did.
+      auto settled_minimum = std::vector<double>(
+          at.size(), std::numeric_limits<double>::infinity());
+      auto last_drop = std::vector<std::size_t>(at.size());
+      for (auto round = std::size_t{0}; round != options.maximum_samples;
+           ++round) {
+        auto settled = true;
+        for (auto k = begin; k != next; ++k) {
+          const auto i = order[k];
+          samplers[i]->take(results[i]);
+          const auto time = results[i].times.back().count();
+          if (time < settled_minimum[i] * (1.0 - options.settled_improvement)) {
+            settled_minimum[i] = time;
+            last_drop[i] = round;
+          }
+          settled = settled and round >= last_drop[i] + options.settled_rounds;
+        }
+        if (round + 1 >= options.samples and settled) {
+          break;
         }
       }
-      const auto settled =
-          std::ranges::all_of(last_drop, [&](std::size_t drop) {
-            return round >= drop + options.settled_rounds;
-          });
-      if (round + 1 >= options.samples and settled) {
+      if (next == order.size()) {
         break;
       }
+      const auto top = product(at[order[next - 1]]);
+      while (begin != next and
+             product(at[order[begin]]) < top / std::numbers::sqrt2) {
+        release(order[begin]);
+        ++begin;
+      }
+    }
+    for (auto& point_sampler : samplers) {
+      point_sampler.reset();
     }
 
     auto time_samples = std::vector<std::vector<double>>{};
@@ -2100,15 +2521,30 @@ struct scaling {
 
     auto line = std::ostringstream{};
     line.setf(std::ios::fixed);
-    line << name << ": " << at.size() << " points";
+    line << name << ": " << at.size() << " points, stopped by the "
+         << stopped_by << ", seed " << ub::inputs::seed();
+    // Each level's M and B in records, so that a change point can be
+    // compared with M.
+    if (not limits.record_bytes.empty()) {
+      for (const auto& level : *levels) {
+        const auto records = in_records(level, limits.record_bytes.front());
+        line << ", M " << static_cast<std::uint64_t>(records.M) << " B "
+             << static_cast<std::uint64_t>(records.B);
+      }
+    }
     auto table = std::ostringstream{};
     auto passed = decide("times", at, time_samples, times, line, table);
     // A point whose times still change over the run measures no steady
-    // state, such as lookups that have not yet reached every key.
+    // state, such as lookups that have not yet reached every key.  Every
+    // point's trend is compared, and its shifts between stages.
+    auto compared = at.size();
+    for (const auto& starts : stage_starts) {
+      compared += starts.empty() ? 0 : starts.size() - 1;
+    }
     for (auto i = std::size_t{0}; i != at.size(); ++i) {
       if (const auto _trend =
               complexity::trend_of(std::span<const double>{time_samples[i]});
-          complexity::unsettled(_trend)) {
+          complexity::unsettled(_trend, compared)) {
         line << ", times at";
         for (const auto size : at[i]) {
           line << ' ' << size;
@@ -2116,6 +2552,26 @@ struct scaling {
         line << " did not settle, changing " << 100.0 * _trend.change
              << "% over the run (z " << _trend.z << ')';
         passed = false;
+      }
+      const auto& starts = stage_starts[i];
+      for (auto k = std::size_t{1}; k < starts.size(); ++k) {
+        const auto& point_times = time_samples[i];
+        const auto stage_end =
+            k + 1 < starts.size() ? starts[k + 1] : point_times.size();
+        const auto before = std::span<const double>{point_times}.subspan(
+            starts[k - 1], starts[k] - starts[k - 1]);
+        const auto after = std::span<const double>{point_times}.subspan(
+            starts[k], stage_end - starts[k]);
+        if (const auto shift = complexity::shift_of(before, after);
+            complexity::unsettled(shift, compared)) {
+          line << ", times at";
+          for (const auto size : at[i]) {
+            line << ' ' << size;
+          }
+          line << " changed " << 100.0 * shift.change << "% between stages (z "
+               << shift.z << ')';
+          passed = false;
+        }
       }
     }
     if (counted) {

@@ -161,7 +161,7 @@ as an expected complexity says.  It passes or fails like any other test.
 using boost::ut::operator""_theta;
 
 "find_containing_polyhedron"_theta(
-    boost::ut::limits{.largest = {1 << 20}},
+    boost::ut::limits{.max_input_size = {1 << 20}},
     boost::ut::complexity::logarithmic) = [&](std::size_t n) {
   auto geometry = make_geometry_system(n);
   return [geometry, point] {
@@ -170,9 +170,11 @@ using boost::ut::operator""_theta;
 };
 ```
 
-`boost::ut::limits` holds the smallest and the largest value of each
-size of the computation, and a budget of time.  The assigned function receives a size, prepares an
-input of that size, and returns the function to measure.
+`boost::ut::limits` holds the smallest and the largest input size,
+`min_input_size` and `max_input_size`, for each input size of the
+computation, the n of O(n), and the longest the test may take,
+`max_test_duration`.  The assigned function receives an input size,
+prepares an input of that size, and returns the function to measure.
 Boost.UT measures the returned function as `_benchmark` does, so the
 preparation takes no part in the times.
 
@@ -189,7 +191,7 @@ using boost::ut::operator""_omicron;
 namespace complexity = boost::ut::complexity;
 
 "update_position_estimates"_omicron(
-    boost::ut::limits{.largest = {1024, 256}},
+    boost::ut::limits{.max_input_size = {1024, 256}},
     complexity::term{complexity::linear, complexity::constant},
     complexity::term{complexity::constant, complexity::linear}) =
     [&](std::size_t n, std::size_t m) { ... };
@@ -198,12 +200,20 @@ namespace complexity = boost::ut::complexity;
 ### Sizes
 
 Boost.UT chooses the sizes, since no one chooses them well by hand.
-Each size starts at its smallest, 16 when none is given, and grows by
-the square root of 2, rounded up, to its largest.  The largest is the
-test's limit of memory, which only the test knows, such as the 1 GB
-that `std::accumulate` would need.  The smallest moves the start past
-sizes the test does not mean, such as the caches for
-`std::accumulate`.
+Each input size starts at its `min_input_size`, 16 when none is
+given, and grows to its `max_input_size` by a ratio that grows with
+the size: 2 to the power of one over max(4, 64 / log2 N), rounded up,
+and at least 1 more.  That is 16 sizes an octave at 16, 8 at 256 and
+4 from 65536, 107 sizes from 16 to 2^22.  Small sizes cost little and
+show effects of small sizes, and of where a size falls in its octave:
+on an Apple M1 Max, libc++'s `std::ranges::lower_bound` took 4.3 ns
+at 29 to 32 elements and 11 ns at 38 to 43, and a fixed ratio falls
+at the same places in every octave, the square root of 2 at two.
+Large sizes cost much, and 4 an octave still place a change point
+within a quarter of an octave.  The `max_input_size` is a limit the
+test may give, such as the 1 GB that `std::accumulate` would need.
+The `min_input_size` moves the start past sizes the test does not
+mean, such as the caches for `std::accumulate`.
 
 The ratio follows from the check.  Whether a set of sizes could decide
 a bound depends only on the terms, the noise floor of 1 % and the
@@ -214,25 +224,65 @@ at a ratio of 2, 24 from 16 to 46341 at the square root of 2, and 68
 from 16 to 5312 at the eighth root of 2.  The finer the ratio, the
 less a test measures, but the more it relies on the noise of
 neighbouring sizes being independent, which the effects of small
-sizes and caches are not.  The square root of 2 measures about a third
-as much as 2 for a linear test.  Sizes rounded up are never below the
-ratio's ideal, and with a relative margin of 10^-12 so that 64 times
-the square root of 2 squared stays 128.
+sizes and caches are not.  Sizes rounded up are never below the
+ratio's ideal, with a relative margin of 10^-12 so that sizes whole
+within rounding do not rise by 1.
 
-The sizes go the whole way to their largest.  A cost that is not the
-expected complexity, such as a step in the cost of each element where
-the data leaves a cache, shows only over the whole range, and sizes
-that stop as soon as the check could decide hide it.  The budget, 30 s
-by default, stops the sizes earlier.  At each step Boost.UT times calls
-at the largest point for at least 1 ms, with their results kept, and
-predicts the time of every point of the next step from it by the
-expected terms, at 2 times 11 samples and as much again to calibrate.
-The sizes stop when the prediction exceeds the budget, before any call
-that would exceed it runs.  Points that need more than 11 samples to
-settle, and costs that grow faster than the expected complexity, make
-a test take longer than its budget, up to 50 s for a 30 s budget.  A
-test whose sizes, within their limits, could not decide its bounds
-fails without measuring.
+The sizes go the whole way to their `max_input_size`.  A cost that is
+not the expected complexity, such as a change point in the cost of
+each element where the data leaves a cache, shows only over the whole
+range, and sizes that stop as soon as the check could decide hide it.
+The test duration and the memory limit stop the sizes earlier.  The
+test duration is the test's `max_test_duration`, 3 min by default, or
+the seconds given with `--benchmark-max-test-duration` if fewer.  At
+each step Boost.UT builds the largest point, measures the time to
+build it, and times calls of it for at least 1 ms, with their results
+kept.  It predicts the time of every point of the next step from the
+call by the expected terms, at 2 times 11 samples, as much again to
+calibrate, and half again for the points measured in two stages, and
+adds the time to build each point in proportion to the product of the
+sizes.  The sizes stop when the time predicted exceeds the test
+duration or the bytes of the largest point's records the memory
+limit, before any point that would exceed them is built.  Points that
+need more than 11 samples to settle, and costs that grow faster than
+the expected complexity, make a test take longer than its
+`max_test_duration`.  A test whose sizes, within their limits, could
+not decide its bounds fails without measuring.
+
+The memory limit is the bytes given with
+`--benchmark-max-memory-bytes`, and without it the test's
+`max_input_size` is the limit.  The test system gives both limits,
+since it knows the computer and how many tests it runs at once, and
+Boost.UT asks nothing of the system it runs on.  As in the
+external-memory model of Aggarwal and Vitter [14], an input size is N,
+the number of records, and a record is what the computation stores
+for each: a byte, a word, a pointer or a block of bytes.  The bytes
+of a point are each N times the `record_bytes` of the limits,
+summed.  A test without `record_bytes` has no memory limit.  The rest
+of the memory of a computation is overhead and is not counted: the
+allocator's, the nodes', spare capacity, and the inputs, which are
+part of the test's memory but not of the benchmark's.  The overhead
+can be large.  A node of `std::map<std::size_t, std::size_t>` took 48
+bytes on the M1 Max, for 16 bytes of value.  macOS kept the freed
+blocks of a test whose sizes grew, up to 12 GiB, until the program
+ended, and tests whose records took 3 GiB took 14 to 20 GB at their
+peak.
+
+The test system may also give the levels of the memory hierarchy,
+fastest first, with `--benchmark-cache-size-bytes` and
+`--benchmark-cache-line-bytes`, one number of bytes for each level in
+each list, separated by commas.  In the external-memory model a level
+has M, the records its memory holds, and B, the records a block
+moves, and a computation's cost is the blocks it moves.  A cache's
+block is its line, and a translation lookaside buffer is a level too,
+whose block is a page and whose memory is its entries' pages.  The
+levels are in bytes, since computers report them in bytes, and
+Boost.UT divides them by `record_bytes`, with B at least 1.  A test
+with `record_bytes` reports each level's M and B, so that a change
+point in its cost can be compared with M.  Lists that cannot be read
+or differ in length fail every scaling test before it measures.  A
+test system that runs tests on every core at once gives a shared
+cache's memory divided among them.
 
 For several sizes, Boost.UT varies each size over its list twice, once
 with the others at their smallest and once with the others at their
@@ -244,23 +294,39 @@ only points where several sizes grow at once tell them apart.  Without
 the diagonal, four nested loops over four sizes failed their lower
 bound.  `boost::ut::scaling` sets the options of the measurement.
 
-A scaling test calibrates every point first and then takes rounds of
+A scaling test measures its points in stages, in order of the product
+of their sizes, and builds each point's data only for its stages.  A
+stage holds the points within a factor of 2 of its first whose
+records together stay within the memory limit, and takes rounds of
 one sample of every point.  A slow period of the computer, such as
-other programs running or the thread moving to a slower core, then
-slows every point a little rather than one point entirely.  The rounds
+other programs
+running or the thread moving to a slower core, then slows every point
+of the stage a little rather than one point entirely.  The rounds
 continue past the first 11 until no point's minimum has dropped by
-more than 1 % in the last 5 rounds, and stop at 101.
+more than 1 % in the last 5 rounds, and stop at 101.  The next stage
+keeps the points in the top half of the factor, which are sampled in
+both, and frees the others.  The data of every point at once would
+take 3.4 times that of the largest with the square root of 2, and 6.3
+times with 4 sizes an octave.
 
 A point whose times still change over the run measured no steady
 state, and the test fails.  Mann and Kendall's test finds a trend in
 the order the samples were taken, and the slope of Theil and Sen, the
 median slope between every two samples, gives the change over the
-run.  A trend counts when it is significant at 0.001 and changed the
-times by at least 10 %, since a computer whose speed drifts by 1 or
-2 % over a long run makes trends significant that matter to no
-check.  On an Apple M1 Max, samples of 1024 lookups of a map of
+run.  A trend counts when it is significant at 0.001, divided among
+the trends and shifts the test compares, and changed the times by at
+least 10 %.  A test of 513 points compared at 0.001 each would find a
+trend by chance in about every other run, and a computer whose speed
+drifts by 1 or 2 % over a long run makes trends significant that
+matter to no check.  On an Apple M1 Max, samples of 1024 lookups of a map of
 4194304 keys fell from 1482 ns to 56 ns over the run, and in a run of
 every test no other point changed by more than 6 %.
+
+A point sampled in two stages fails the same way when Mann and
+Whitney's test finds its samples in the second differ from those in
+the first, significant at the same level and by at least 10 % of the
+median, since a stage that ran slower would otherwise look like a
+change point in the cost.
 
 A scaling test fits the median of each point's samples, not the
 minimum.  The cost of a computation whose work depends on its data,
@@ -438,12 +504,21 @@ them, so the tests that write files belong to a `suite`.
 
 ## Theory tests
 
-`test/ut/ub.cpp` is the unit test of `boost/ut/ub.hpp`, as
-`test/ut/ut.cpp` is of `boost/ut.hpp`.  It first tests the statistics
-and the fitting on values whose class is known exactly.  It then
+The tests of `boost/ut/ub.hpp` are separate programs, so that a test
+system can build and run them at once, or one at a time where they
+would disturb each other's measurements: Boost.UT runs the tests of a
+program one after another.  CTest's resource groups and locks, b2's
+semaphores, Meson's benchmarks and Bazel's exclusive tests each
+decide that.  `test/ut/ub_measure.cpp` tests how Boost.UT measures:
+the sampler, the statistics and the fitting on values whose class is
+known exactly, the sizes and the memory.  `test/ut/ub_theory.cpp`
 checks the measurements against computations whose complexity theory
-gives, and fails if the scaling tests do not pass their bounds.
-The suite `theory` holds simple loops.
+gives, and fails if the scaling tests do not pass their bounds.  One
+program for each standard header measures the operations whose
+complexity the standard states: `ub_vector`, `ub_deque`, `ub_map`,
+`ub_unordered_map`, `ub_algorithm`, `ub_cstdlib` and `ub_numeric`.
+
+`ub_theory` holds simple loops.
 
 1. Loops 1 to 5 deep, N each, linear, quadratic, then `power{3}`, `power{4}` and `power{5}`.
 2. A loop halving N, logarithmic, and a loop while j * j < N, `power{0.5}`.
@@ -453,8 +528,8 @@ The suite `theory` holds simple loops.
 6. Four nested loops over four sizes, the product of the four.
 7. Two nested loops over two sizes around a loop halving a third, linear in the two and logarithmic in the third.
 
-The suite `standard library` holds operations whose complexity the
-standard states.
+The programs of the standard headers hold operations whose complexity
+the standard states.
 
 1. N calls of `push_back` on an empty `std::vector` and on an empty `std::deque`, each amortized constant, linear.
 2. `std::ranges::lower_bound` on a sorted vector, logarithmic.
@@ -463,14 +538,18 @@ standard states.
 5. `std::ranges::sort` and `std::qsort` of a shuffled vector, linearithmic.
 6. `std::accumulate` over 32 MB to 1 GB, linear, tagged `long`.
 
-`std::ranges::make_heap`, `std::ranges::sort` and `std::qsort` take
-random orderings, made before anything is timed, enough for 2^20
-elements and at least 16.  A timed call copies the next one into a
-buffer allocated beforehand, since the operations rearrange it.
-Rearranging the same order every call let the branch predictor learn
-it at small N.  On an Apple M1 Max, libstdc++'s `std::ranges::sort`
-then took 0.66 ns per N log N step up to N = 1024 and 2.35 ns from
-4096.
+Their inputs come from `boost::ut::ub::inputs`, made before anything
+is timed and named after the models of average-case analysis whose
+theory each test checks.  `std::ranges::make_heap`, `std::ranges::sort`
+and `std::qsort` take `random_permutations`, the random permutation
+model, at least 2^20 elements in all and at least one permutation.  A
+timed call copies the next one into a buffer allocated beforehand,
+since the operations rearrange it.  Rearranging the same order every
+call let the branch predictor learn it at small N.  On an Apple M1
+Max, libstdc++'s `std::ranges::sort` then took 0.66 ns per N log N
+step up to N = 1024 and 2.35 ns from 4096.  The inputs' random numbers
+take the seed `--rng-seed` gives, or one from the clock, which each
+scaling test reports so that a run can be repeated.
 
 The innermost loop bodies take a step, 16 dependent multiply-adds, a
 constant block of work that no compiler can replace by a formula and
@@ -485,18 +564,20 @@ do either.  A 2-deep loop of them took 0.6 ns per iteration at N = 256
 and 1.4 ns at the other sizes, and the test failed in 5 runs of 10.
 
 The lookups look up keys made before anything is timed.
-`std::map::find` and `std::unordered_map::find` look up every key of
-the container, in a new random order for each pass, as many lookups
-as keys but at least 2^20 and at most 2^26, after one pass over every
-key before anything is timed, so that the lookups that are timed find
-the container as in a steady state.  Fewer lookups would repeat an
-order the branch predictor learns: one order of 16 to 1024 keys let
-`std::map::find` take 2.5 to 6.5 ns on an Apple M1 Max, against 10.5
-to 33.5 ns over 2^20 lookups.  More would take more memory than the
-container.  `std::ranges::lower_bound` searches
-random sorted data for random values, any of which may fall between
-the data.  A test only measures, so the lookups are independent of
-each other, and a computer may run several at once.
+`std::map::find` and `std::unordered_map::find` take
+`successful_searches`, Knuth's successful searches with every key
+equally likely: every key of the container, in a new random order for
+each pass, as many searches as keys but at least 2^20 and at most
+2^26, after one pass over every key before anything is timed, so that
+the lookups that are timed find the container as in a steady state.
+Fewer lookups would repeat an order the branch predictor learns: one
+order of 16 to 1024 keys let `std::map::find` take 2.5 to 6.5 ns on an
+Apple M1 Max, against 10.5 to 33.5 ns over 2^20 lookups.  More would
+take more memory than the container.  `std::ranges::lower_bound`
+searches `uniform_order_statistics`, sorted uniform deviates, for
+`uniform_deviates`, any of which may fall between them.  A test only
+measures, so the lookups are independent of each other, and a computer
+may run several at once.
 
 `std::accumulate` is linear only beyond the last-level cache, where
 memory bandwidth gives every element the same cost.  On the M1 Max,
@@ -511,7 +592,7 @@ only on request.
 
 Built with clang in an optimized build on an Apple M1 Max, with the
 sizes going the whole way, the tests took about 7.5 min.  Every test
-of `theory` passed but the four nested loops, whose budget stopped
+of `theory` passed but the four nested loops, whose test duration stopped
 their sizes at 46 each.  Loops 1 to 5 deep took 9 to 42 sizes, the
 halving loop 117, from 16 to 2^62, and the slopes were 1.00 to 5.00,
 1.08 to 1.09 for N log N and 0.50 and 1.50 for the square roots.  The
@@ -601,3 +682,4 @@ because they work on compiled objects rather than on running code.
 11. Simon F. Goldsmith, Alex S. Aiken and Daniel S. Wilkerson, Measuring Empirical Computational Complexity, FSE 2007, https://doi.org/10.1145/1287624.1287681.
 12. University of Minnesota Internet Gopher Team, Definition of tab-separated-values (tsv), IANA media type text/tab-separated-values, https://www.iana.org/assignments/media-types/text/tab-separated-values.
 13. Norman R. Draper and Harry Smith, Applied Regression Analysis, third edition, Wiley, 1998, the extra sum of squares and pure error.
+14. Alok Aggarwal and Jeffrey Scott Vitter, The input/output complexity of sorting and related problems, Communications of the ACM 31(9):1116-1127, 1988, https://doi.org/10.1145/48529.48535.

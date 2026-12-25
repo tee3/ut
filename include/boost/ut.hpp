@@ -744,6 +744,10 @@ struct cfg {
   static inline bool show_reporters = false;   // <- done
   static inline std::string sort_order = "decl";
   static inline std::string benchmark_format;
+  static inline std::size_t benchmark_max_test_duration = 0;  // s, 0: the test's
+  static inline std::size_t benchmark_max_memory_bytes = 0;    // bytes, 0: the test's
+  static inline std::string benchmark_cache_size_bytes;  // per level, fastest first
+  static inline std::string benchmark_cache_line_bytes;
   static inline std::size_t rnd_seed = 0;        // 0: use time
   static inline std::string use_colour = "yes";  // <- done
   static inline bool show_lib_identity = false;  // <- done
@@ -772,7 +776,11 @@ struct cfg {
   {"--libidentify", "", std::ref(show_lib_identity), "report name and version according to libidentify standard"},
   {"--wait-for-keypress", "<never|start|exit|both>", std::ref(wait_for_keypress), "waits for a keypress before exiting"},
   {"--feature", "<filename>", std::ref(feature_filename), "gherkin feature file, see bdd::gherkin::feature_file()"},
-  {"--benchmark", "<format>", std::ref(benchmark_format), "write each benchmark's measurements to a file in <format> (tsv)"}
+  {"--benchmark", "<format>", std::ref(benchmark_format), "write each benchmark's measurements to a file in <format> (tsv)"},
+  {"--benchmark-max-test-duration", "<seconds>", std::ref(benchmark_max_test_duration), "the most time a scaling test may take (defaults to the test's max_test_duration)"},
+  {"--benchmark-max-memory-bytes", "<bytes>", std::ref(benchmark_max_memory_bytes), "the most memory the records of a scaling test may take at once (defaults to the test's max_input_size)"},
+  {"--benchmark-cache-size-bytes", "<bytes,...>", std::ref(benchmark_cache_size_bytes), "the memory of each level of the memory hierarchy, fastest first (default none)"},
+  {"--benchmark-cache-line-bytes", "<bytes,...>", std::ref(benchmark_cache_line_bytes), "the block each level moves, a cache line or a page, one for each memory size"}
       // clang-format on
   };
 

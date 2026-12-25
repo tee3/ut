@@ -1478,17 +1478,25 @@ Completed =====================================================================
 > `"name"_omicron`, `"name"_omega` and `"name"_theta` measure the function
 > returned for each size and fail unless its times, and its instruction counts
 > where the computer provides them, grow at most as, at least as or exactly as
-> the expected complexity.  The sizes grow by the square root of 2 within
-> `limits`, and a test fails when they cannot tell the expected complexity from
-> its neighbours.  Several sizes take one limit each and a sum of
-> `complexity::term`s.
+> the expected complexity.  The sizes grow within `limits`, 16 to an octave at
+> 16 and 4 from 65536, while the predicted time stays within the test duration
+> and the records within the memory limit, and a test fails when they cannot
+> tell the expected complexity from its neighbours.  Several sizes take one limit
+> each and a sum of `complexity::term`s.
 
 > Scaling tests fit the median time of each size, so they measure the average
 > case over the inputs the function supplies.  Inputs for an average case are
 > random and made before the function returned is timed.
 
 > The command line option `--benchmark tsv` writes each test's measurements to a
-> tab-separated file in the working directory.
+> tab-separated file in the working directory.  `--benchmark-max-test-duration
+> <seconds>` sets the most time a scaling test may take, its `max_test_duration`
+> by default, and `--benchmark-max-memory-bytes <bytes>` the most memory
+> its records may take at once, its `max_input_size` by default.
+> `--benchmark-cache-size-bytes <bytes,...>` and `--benchmark-cache-line-bytes
+> <bytes,...>` give the memory and the block of each level of the memory
+> hierarchy, fastest first, and a scaling test with `record_bytes` reports each
+> level's M and B in records.
 
 > [Example](example/ub.cpp), [requirements](ub-requirements.md)
 
@@ -2016,15 +2024,40 @@ namespace boost::inline ext::ut::inline v2_3_1 {
   }
 
   /**
-   * One value for each size of the computation, up to four; the sizes
-   * grow by the square root of 2 from smallest (16 if empty) to largest
-   * while the predicted time of the test stays within the budget
+   * One value for each input size of the computation, up to four; the input
+   * sizes grow from min_input_size (16 if empty) to max_input_size,
+   * 2^(1 / max(4, 64 / log2 n)) at a time, while the predicted time of the
+   * test stays within max_test_duration and the records of its largest
+   * point within the memory limit; an input size is N, the number of
+   * records, as in the external-memory model
    */
   struct limits {
-    std::vector<std::size_t> smallest{};
-    std::vector<std::size_t> largest{};
-    std::chrono::nanoseconds budget = std::chrono::seconds{30};
+    std::vector<std::size_t> min_input_size{};
+    std::vector<std::size_t> max_input_size{};
+    std::chrono::nanoseconds max_test_duration = std::chrono::minutes{3};
+    std::vector<std::size_t> record_bytes{};
   };
+
+  /**
+   * Inputs for scaling tests, made before anything is timed, from an
+   * engine seeded by --rng-seed or the clock; between 2^20 and 2^26 of
+   * them, n for size n
+   */
+  namespace ub::inputs {
+    auto random_engine() -> std::mt19937_64;
+    template <class T> class input_cycle;  // next() takes the next in turn
+    auto successful_searches(std::size_t n, std::mt19937_64&)
+        -> input_cycle<std::size_t>;  // every key 0 to n - 1, each pass shuffled
+    template <std::integral T>
+    auto uniform_deviates(std::size_t n, std::mt19937_64&) -> input_cycle<T>;
+    template <std::integral T>
+    auto uniform_order_statistics(std::size_t n, std::mt19937_64&)
+        -> std::vector<T>;  // n uniform deviates, sorted
+    template <std::integral T = int>
+    class random_permutations;  // next() copies the next into a buffer
+    template <class F>
+    auto steady_state(F f, std::size_t calls) -> F;  // f after calls calls
+  }
 
   enum class bound { omicron, omega, theta };
 
@@ -2049,7 +2082,7 @@ namespace boost::inline ext::ut::inline v2_3_1 {
     [[nodiscard]] auto operator""_benchmark(const char*, std::size_t);
 
     /**
-     * @example "name"_theta(limits{.largest = {1 << 20}}, complexity::linear) =
+     * @example "name"_theta(limits{.max_input_size = {1 << 20}}, complexity::linear) =
      *              [](std::size_t n) { return [n] { return f(n); }; };
      */
     [[nodiscard]] auto operator""_omicron(const char*, std::size_t); /// at most

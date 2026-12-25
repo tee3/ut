@@ -28,7 +28,20 @@ else()
 endif()
 
 ut(ut)
-ut(ub)
+foreach(
+  program
+  ub_measure
+  ub_theory
+  ub_vector
+  ub_deque
+  ub_map
+  ub_unordered_map
+  ub_algorithm
+  ub_cstdlib
+  ub_numeric
+)
+  ut(${program})
+endforeach()
 
 # These tests end the program with an error on purpose, so they cannot
 # run after the build.
