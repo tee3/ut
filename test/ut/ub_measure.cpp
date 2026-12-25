@@ -336,6 +336,21 @@ int main(int argc, const char** argv) {
     expect(blocks.M == 512.0_d and blocks.B == 1.0_d);
   };
 
+  "change points"_test = [] {
+    // Segments starting at sizes 16 and 64 of 16, 32, 64, 128: one change
+    // point, at the geometric mean of 32 and 64, 32 sqrt 2 = 45.2548.
+    const auto sizes = std::vector<double>{16, 32, 64, 128};
+    const auto points =
+        ut::change_points_of(sizes, std::vector<std::size_t>{0, 2});
+    expect(points.size() == 1_u);
+    expect(std::abs(points.at(0) - 45.254834) < 1e-6);
+    // One segment: no change point.
+    expect(ut::change_points_of(sizes, std::vector<std::size_t>{0}).empty());
+    expect(ut::bytes_text(512.0) == "512 B");
+    expect(ut::bytes_text(1536.0) == "1.5 KiB");
+    expect(ut::bytes_text(12.0 * 1024 * 1024) == "12 MiB");
+  };
+
   "segments"_test = [] {
     // N log N at sizes 16 to 2^20 a square root of 2 apart, costing 60%
     // more per unit of work from 2^12 on: one change point, before 4096.

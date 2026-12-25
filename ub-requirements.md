@@ -467,6 +467,99 @@ memory system or at noise, and the report gives both checks.  Where
 the computer provides no counters, the test decides on the times
 alone and reports that the counters are unavailable.
 
+### Memory levels in the expected complexity
+
+This section is a design whose decisions are made and which is not
+yet built.  It follows
+the external-memory model of Aggarwal and Vitter [14] and its
+cache-oblivious form [15], in which a computation of N records costs
+its operations and the blocks it moves between levels of memory.
+Each level has M, the records its memory holds, and B, the records a
+block moves.  Below M a level moves no blocks after the first touch,
+and above it the costs of the model are these.
+
+| Computation | Blocks moved past M |
+|---|---|
+| A scan, such as `std::accumulate` or `push_back` | N / B |
+| A binary search, such as `std::ranges::lower_bound` | log2(N / M) per search |
+| A search of a node tree, such as `std::map::find` | log2(N / M) per search, M in nodes |
+| A hashed lookup, such as `std::unordered_map::find` | 1 or 2 per lookup |
+| A comparison sort, such as `std::ranges::sort` | (N / B) log2(N / M) |
+| An optimal external sort | (N / B) log_{M/B}(N / B) |
+
+In none of these does a level change the complexity class past its
+M.  A binary search is still logarithmic and a sort still N log N.
+A level changes the cost of each unit of work, as a hinge at N = M,
+which is the change point that segments find.  A bound therefore
+holds within segments and across them, and the theory predicts where
+each change point lies.
+
+#### Terms
+
+A term gains an optional level: the term's class past the level's M,
+zero below it, such as max(0, log2(N / M)) for a search.  The fit
+stays least squares, since each term is still linear in its
+coefficient once M and B are known.  The expected terms of a test
+then name both its work and its blocks, such as log N plus log2(N /
+M) for each level for `lower_bound`, and a test checks the model the
+theory gives, not only its class.
+
+#### Estimating M
+
+Without the cache options, a test estimates M from its change points.
+Segmented regression with M as the unknown breakpoint is Muggeo's
+method [16], and `segments_of` already finds the change points.  A
+change point at N records of `record_bytes` estimates a level of N
+times `record_bytes` bytes.  With the cache options given as well, the
+two compare, and their ratio estimates the bytes a structure keeps
+for each record.  A map whose change point falls at a third of the M
+its records predict keeps about three times its records' bytes, its
+nodes.
+
+#### Estimating B
+
+A sweep over N cannot tell B, since only the coefficient over B
+appears.  B shows when the record varies, as in the cache
+measurements of Saavedra and Smith [17], who varied the stride.  A
+test of random access past M moves one block for each access while a
+record fits a block, so its cost per access stays flat as records
+grow and rises in proportion beyond B.  The knee in `record_bytes`
+estimates B.  A scan costs the same for each byte below B, so only
+random access shows it.
+
+#### Record types
+
+`record_type` is a factor of a test in the sense of experimental
+design [18], with levels for the fundamental things a computation
+stores.
+
+| Level | Type | Bytes on the M1 Max |
+|---|---|---|
+| byte | `std::byte` | 1 |
+| word | `int`, which has the natural size the architecture suggests | 4 |
+| pointer | `void*`, the machine's word | 8 |
+| block of N bytes | `std::array<std::byte, N>` | N |
+
+A container test runs once for each level, and `record_bytes` is the
+type's size.  Small records put many in a block and show the
+container's overhead, large ones put one in a block, and blocks of 16
+to 4096 bytes find B.
+
+#### Limits of the model
+
+1. The ideal cache of the model is fully associative with optimal replacement.  Least recently used replacement with twice the memory moves at most twice the blocks [19], and caches are set-associative, so conflicts can add blocks.
+2. Hardware prefetching hides most of the blocks of a scan, so the model predicts random access better than scans.
+3. The cache-oblivious bounds assume a tall cache, M at least B squared.
+4. A shared cache serves every test running at once, and the test system gives each its share.
+5. A translation lookaside buffer is a level whose block is a page, and its misses can add a change point of their own.
+
+#### Decisions
+
+1. Terms gain levels: a term may hold a level's class past its M, zero below it.
+2. `record_type` is part of `ub.hpp`, since a test needs it to run over its record types.
+3. A test reports everything the model has: N, each level's M and B, the change points, M estimated from them, and the bytes a structure keeps for each record.
+4. A word is `int`, the one type the standard gives the natural size of the architecture.  C++ has no type for a machine word, and the pointer is the record of the machine's word size.
+
 ## Predicted cycles
 
 `llvm-mca` predicts the cycles per iteration of a loop on a named CPU
@@ -683,3 +776,8 @@ because they work on compiled objects rather than on running code.
 12. University of Minnesota Internet Gopher Team, Definition of tab-separated-values (tsv), IANA media type text/tab-separated-values, https://www.iana.org/assignments/media-types/text/tab-separated-values.
 13. Norman R. Draper and Harry Smith, Applied Regression Analysis, third edition, Wiley, 1998, the extra sum of squares and pure error.
 14. Alok Aggarwal and Jeffrey Scott Vitter, The input/output complexity of sorting and related problems, Communications of the ACM 31(9):1116-1127, 1988, https://doi.org/10.1145/48529.48535.
+15. Matteo Frigo, Charles E. Leiserson, Harald Prokop and Sridhar Ramachandran, Cache-oblivious algorithms, FOCS 1999, https://doi.org/10.1109/SFFCS.1999.814600.
+16. Vito M. R. Muggeo, Estimating regression models with unknown break-points, Statistics in Medicine 22(19):3055-3071, 2003, https://doi.org/10.1002/sim.1545.
+17. Rafael H. Saavedra and Alan Jay Smith, Measuring cache and TLB performance and their effect on benchmark runtimes, IEEE Transactions on Computers 44(10):1223-1235, 1995, https://doi.org/10.1109/12.467697.
+18. Catherine C. McGeoch, A Guide to Experimental Algorithmics, Cambridge University Press, 2012.
+19. Daniel D. Sleator and Robert E. Tarjan, Amortized efficiency of list update and paging rules, Communications of the ACM 28(2):202-208, 1985, https://doi.org/10.1145/2786.2793.

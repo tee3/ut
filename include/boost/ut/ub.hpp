@@ -1650,6 +1650,36 @@ struct memory_level {
   return result;
 }
 
+/// Bytes in B, KiB, MiB or GiB, with one decimal below 10.
+[[nodiscard]] inline auto bytes_text(double _bytes) -> std::string {
+  auto unit = std::string_view{"B"};
+  for (const auto next : {"KiB", "MiB", "GiB"}) {
+    if (_bytes < 1024.0) {
+      break;
+    }
+    _bytes /= 1024.0;
+    unit = next;
+  }
+  auto text = std::ostringstream{};
+  text.setf(std::ios::fixed);
+  text.precision(_bytes < 10.0 ? 1 : 0);
+  text << _bytes << ' ' << unit;
+  return text.str();
+}
+
+/// The N of the change points before each segment but the first of a
+/// one-size measurement at _sizes, each at the geometric mean of the
+/// sizes on either side, as complexity::segments_of places them.
+[[nodiscard]] inline auto change_points_of(std::span<const double> _sizes,
+                                           std::span<const std::size_t> _starts)
+    -> std::vector<double> {
+  auto result = std::vector<double>{};
+  for (auto k = std::size_t{1}; k < _starts.size(); ++k) {
+    result.push_back(std::sqrt(_sizes[_starts[k] - 1] * _sizes[_starts[k]]));
+  }
+  return result;
+}
+
 /// M and B of a level in records of _record_bytes: the records its
 /// memory holds and the records a block moves, at least 1.
 struct memory_level_records {
@@ -2115,20 +2145,10 @@ struct scaling {
   [[nodiscard]] auto size_text(std::size_t size) const -> std::string {
     auto text = std::to_string(size);
     if (not limits.record_bytes.empty()) {
-      auto bytes = static_cast<double>(size * limits.record_bytes.front());
-      auto unit = std::string_view{"B"};
-      for (const auto next : {"KiB", "MiB", "GiB"}) {
-        if (bytes < 1024.0) {
-          break;
-        }
-        bytes /= 1024.0;
-        unit = next;
-      }
-      auto with_bytes = std::ostringstream{};
-      with_bytes.setf(std::ios::fixed);
-      with_bytes.precision(bytes < 10.0 ? 1 : 0);
-      with_bytes << text << " (" << bytes << ' ' << unit << ')';
-      text = with_bytes.str();
+      text += " (" +
+              bytes_text(static_cast<double>(size) *
+                         static_cast<double>(limits.record_bytes.front())) +
+              ")";
     }
     return text;
   }
@@ -2192,6 +2212,17 @@ struct scaling {
     auto sizes = std::vector<double>{};
     for (const auto& point : at) {
       sizes.push_back(static_cast<double>(point.front()));
+    }
+    // Each change point's N, with the bytes of its records where the
+    // limits give the record's bytes.
+    for (const auto N : change_points_of(sizes, starts)) {
+      line << ", change point at N "
+           << static_cast<std::uint64_t>(std::round(N));
+      if (not limits.record_bytes.empty()) {
+        line << " ("
+             << bytes_text(N * static_cast<double>(limits.record_bytes.front()))
+             << ')';
+      }
     }
     line << ", slope " << complexity::slope(sizes, values);
     if (not decided) {
@@ -2523,13 +2554,16 @@ struct scaling {
     line.setf(std::ios::fixed);
     line << name << ": " << at.size() << " points, stopped by the "
          << stopped_by << ", seed " << ub::inputs::seed();
-    // Each level's M and B in records, so that a change point can be
-    // compared with M.
+    // N, the record's bytes and each level's M and B in records, counted
+    // from the fastest, so that a change point can be compared with M.
     if (not limits.record_bytes.empty()) {
-      for (const auto& level : *levels) {
-        const auto records = in_records(level, limits.record_bytes.front());
-        line << ", M " << static_cast<std::uint64_t>(records.M) << " B "
-             << static_cast<std::uint64_t>(records.B);
+      line << ", N " << at.front().front() << " to " << at.back().front()
+           << " records of " << limits.record_bytes.front() << " bytes";
+      for (auto k = std::size_t{0}; k != levels->size(); ++k) {
+        const auto records =
+            in_records((*levels)[k], limits.record_bytes.front());
+        line << ", M" << k + 1 << ' ' << static_cast<std::uint64_t>(records.M)
+             << " B" << k + 1 << ' ' << static_cast<std::uint64_t>(records.B);
       }
     }
     auto table = std::ostringstream{};
