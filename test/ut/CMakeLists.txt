@@ -31,6 +31,7 @@ ut(ut)
 foreach(
   program
   ub_measure
+  ub_model
   ub_theory
   ub_vector
   ub_deque

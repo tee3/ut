@@ -469,52 +469,141 @@ alone and reports that the counters are unavailable.
 
 ### Memory levels in the expected complexity
 
-This section is a design whose decisions are made and which is not
-yet built.  It follows
-the external-memory model of Aggarwal and Vitter [14] and its
-cache-oblivious form [15], in which a computation of N records costs
-its operations and the blocks it moves between levels of memory.
-Each level has M, the records its memory holds, and B, the records a
-block moves.  Below M a level moves no blocks after the first touch,
-and above it the costs of the model are these.
+This section is a design whose decisions are made and which is being
+built.  It follows the external-memory model of Aggarwal and Vitter
+[14] and its cache-oblivious form [15], in which a computation of N
+records costs its operations and the blocks it moves between levels
+of memory.  Each level has M, the records its memory holds, and B,
+the records a block moves.  A level changes the cost of each unit of
+work past its M, and in none of the tests here does it change the
+complexity class: a binary search is still logarithmic and a sort
+still N log N.  A bound therefore holds over the whole range once
+the model includes the levels.
 
-| Computation | Blocks moved past M |
-|---|---|
-| A scan, such as `std::accumulate` or `push_back` | N / B |
-| A binary search, such as `std::ranges::lower_bound` | log2(N / M) per search |
-| A search of a node tree, such as `std::map::find` | log2(N / M) per search, M in nodes |
-| A hashed lookup, such as `std::unordered_map::find` | 1 or 2 per lookup |
-| A comparison sort, such as `std::ranges::sort` | (N / B) log2(N / M) |
-| An optimal external sort | (N / B) log_{M/B}(N / B) |
+#### The cost model
 
-In none of these does a level change the complexity class past its
-M.  A binary search is still logarithmic and a sort still N log N.
-A level changes the cost of each unit of work, as a hinge at N = M,
-which is the change point that segments find.  A bound therefore
-holds within segments and across them, and the theory predicts where
-each change point lies.
+The time of a call is a sum of three kinds of terms, each linear in
+its coefficient.
 
-#### Terms
+1. The expected terms and the terms they dominate, as the check fits them now.
+2. Periodic fluctuations, which the theory of the algorithm gives.
+3. One memory term for each level, zero below the level's breakpoint ψ.
 
-A term gains an optional level: the term's class past the level's M,
-zero below it, such as max(0, log2(N / M)) for a search.  The fit
-stays least squares, since each term is still linear in its
-coefficient once M and B are known.  The expected terms of a test
-then name both its work and its blocks, such as log N plus log2(N /
-M) for each level for `lower_bound`, and a test checks the model the
-theory gives, not only its class.
+The instruction counts have no memory terms, since a level changes
+the time of an instruction and not their number.  Where a computer
+gives counters, a change in the times alone is a level, and a change
+in both is the algorithm.
 
-#### Estimating M
+#### Periodic fluctuations
 
-Without the cache options, a test estimates M from its change points.
-Segmented regression with M as the unknown breakpoint is Muggeo's
-method [16], and `segments_of` already finds the change points.  A
-change point at N records of `record_bytes` estimates a level of N
-times `record_bytes` bytes.  With the cache options given as well, the
-two compare, and their ratio estimates the bytes a structure keeps
-for each record.  A map whose change point falls at a third of the M
-its records predict keeps about three times its records' bytes, its
-nodes.
+The analysis of algorithms gives costs of the form f(N) (c + P(log
+N)), with P periodic of period 1, as for mergesort, whose average
+cost is N lg N plus N times a periodic function of lg N, which
+Flajolet and Golin found with the Mellin transform [20].  Two forms
+are fitted.
+
+1. `table_expansion`: a dynamic table that grows by a factor g when full, as in Cormen, Leiserson, Rivest and Stein [21], copies every record at each expansion.  The records copied in reaching N, the sum of the capacities below N, is an exact column, and g is chosen among 1.5 and 2 by the smaller residual.  This is the cost that segments of `push_back` split at every expansion.
+2. `fourier_fluctuation`: where the theory gives a period but no shape, as for the floor of log2 N of a binary search, the leading term times the sine and cosine of 2 pi k log2 N for k up to the harmonics given, at most 1 at 4 sizes an octave.
+
+#### Memory terms
+
+A memory term's form follows the test's access pattern, not its
+complexity class.  With least recently used replacement, which the
+caches of the computers here approximate, these are the misses of
+one access past the breakpoint ψ, in records.
+
+| Access pattern | Misses past ψ | Example |
+|---|---|---|
+| `uniform` | the leading term times 1 - ψ / N | hashed lookups, each record as likely |
+| `cyclic` | the leading term, a step at ψ | repeated scans, such as `std::accumulate` |
+| `halving` | the leading term over log2 N times log2(N / ψ) | binary search, tree search, quicksort |
+
+1. Uniform: under the independent reference model with equal probabilities, the cache holds a uniformly random set of its records, so an access hits with probability ψ / N.  This follows from the model and is the case in which the approximation of Che, Tung and Wang is exact [22].
+2. Cyclic: least recently used replacement evicts the record a loop larger than the cache needs next, so every access misses [23].
+3. Halving: a search that halves its range visits one record of each depth, and the top log2 ψ depths, which every search visits, stay in the cache.  The misses are the depths below them, log2(N / ψ).  This follows from the model.
+
+B does not appear, since one block holds B records of a scan and one
+record of a random access, and its factor is in the coefficient.
+
+#### Breakpoints
+
+The breakpoint ψ of a level is a parameter of the fit, as in Muggeo's
+segmented regression [16], and the memory term is a hinge in the
+sense of Friedman's adaptive regression splines [24].  ψ is the N at
+which the level fills, not M, since a structure keeps more than its
+records.  The fit searches ψ by the squares of the fit at each
+candidate, the profile, within bounds from the model.
+
+1. ψ is at most M divided by `record_bytes`, since a structure keeps at least its records.
+2. The breakpoints of the levels are in order of their M.
+3. A memory term's coefficient is at least 0, since misses cost time.
+
+A breakpoint at a bound, or with a negative coefficient, is not
+identified and is reported so, without a value.  An identified
+breakpoint has an interval, the ψ whose squares stay within those
+the F distribution allows at the significance level, as for any
+nonlinear least squares [25], and gives the bytes the structure keeps
+for each record, M over ψ.
+
+A breakpoint exists only if its memory term does, so a search over
+candidate breakpoints finds an improvement by chance at one of them,
+the problem Davies described [27].  A memory term therefore counts
+only when it improves the fit significantly at the significance level
+divided among the candidates searched, as the check divides it among
+its comparisons.  With the cache options, a test fits one memory term
+for each level.  Without them, it adds levels one at a time, up to 3,
+while each is significant, as in the sequential tests of Bai and
+Perron [28].  The Schwarz criterion, which Yao used for the number of
+change points [26], chose a level in 13 of 200 runs of linear times
+with noise alone, and the test above in 2 of 2000, the significance
+level.  The number is capped, since free hinges in a convex sum could
+take up a challenger and keep the upper bound from failing.
+`decidable` includes the memory and periodic terms, so that it does
+not overstate the power of a check.
+
+#### Synthetic tests
+
+The fit is tested before it decides any test, on times made from the
+model with known parameters at the sizes of the ladder: a level with
+known ψ and coefficient, a table expansion with known g, a
+fluctuation with known amplitude, and noise of known size.  The fit
+must recover each parameter within its interval, fail the upper bound
+of linear times with a hidden N log N, and find a level in pure noise
+no more often than the significance level.  The expected values come
+from the parameters, never from the fit.
+
+#### Interface
+
+```cpp
+namespace boost::ut::complexity {
+enum class access_pattern { uniform, cyclic, halving };
+struct table_expansion { std::vector<double> factors{1.5, 2.0}; };
+struct fourier_fluctuation { double base = 2.0; std::size_t harmonics = 1; };
+struct cost_model {
+  std::vector<term> expected{};
+  std::optional<table_expansion> expansion{};
+  std::optional<fourier_fluctuation> fluctuation{};
+  std::optional<access_pattern> access{};
+};
+struct breakpoint_bounds { double lower{}, upper{}; };  // in records
+struct breakpoint {
+  std::optional<double> psi{};  // empty when not identified
+  double lower{}, upper{};      // its interval
+};
+struct cost_fit {
+  fit linear{};                         // the coefficients at the breakpoints
+  std::vector<breakpoint> breakpoints{};  // one for each level fitted
+  std::optional<double> growth_factor{};  // the g of the table expansion
+};
+auto fit_cost(const cost_model&, std::span<const double> sizes,
+              std::span<const double> values,
+              std::span<const breakpoint_bounds>, const noise& = {}) -> cost_fit;
+}  // namespace boost::ut::complexity
+
+"map find"_theta(limits{...},
+                 complexity::cost_model{.expected = {complexity::logarithmic},
+                                        .access = complexity::access_pattern::halving}) = ...;
+```
 
 #### Estimating B
 
@@ -781,3 +870,12 @@ because they work on compiled objects rather than on running code.
 17. Rafael H. Saavedra and Alan Jay Smith, Measuring cache and TLB performance and their effect on benchmark runtimes, IEEE Transactions on Computers 44(10):1223-1235, 1995, https://doi.org/10.1109/12.467697.
 18. Catherine C. McGeoch, A Guide to Experimental Algorithmics, Cambridge University Press, 2012.
 19. Daniel D. Sleator and Robert E. Tarjan, Amortized efficiency of list update and paging rules, Communications of the ACM 28(2):202-208, 1985, https://doi.org/10.1145/2786.2793.
+20. Philippe Flajolet and Mordecai Golin, Mellin transforms and asymptotics: the mergesort recurrence, Acta Informatica 31:673-696, 1994.
+21. Thomas H. Cormen, Charles E. Leiserson, Ronald L. Rivest and Clifford Stein, Introduction to Algorithms, third edition, MIT Press, 2009, section 17.4, dynamic tables.
+22. Hao Che, Ye Tung and Zhijun Wang, Hierarchical web caching systems: modeling, design and experimental results, IEEE Journal on Selected Areas in Communications 20(7):1305-1314, 2002.
+23. Song Jiang and Xiaodong Zhang, LIRS: an efficient low inter-reference recency set replacement policy to improve buffer cache performance, SIGMETRICS 2002.
+24. Jerome H. Friedman, Multivariate adaptive regression splines, Annals of Statistics 19(1):1-67, 1991.
+25. Douglas M. Bates and Donald G. Watts, Nonlinear Regression Analysis and Its Applications, Wiley, 1988.
+26. Yi-Ching Yao, Estimating the number of change-points via Schwarz' criterion, Statistics and Probability Letters 6(3):181-189, 1988.
+27. Robert B. Davies, Hypothesis testing when a nuisance parameter is present only under the alternative, Biometrika 64(2):247-254, 1977.
+28. Jushan Bai and Pierre Perron, Estimating and testing linear models with multiple structural changes, Econometrica 66(1):47-78, 1998.

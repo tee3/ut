@@ -1176,7 +1176,9 @@ struct bounds {
 [[nodiscard]] inline auto check(const std::vector<std::vector<double>>& points,
                                 std::span<const double> values,
                                 const std::vector<term>& expected,
-                                const noise& _noise = {}) -> bounds {
+                                const noise& _noise = {},
+                                std::span<const std::vector<double>> extra = {})
+    -> bounds {
   assert(not points.empty() and points.size() == values.size());
   const auto dimensions = points.front().size();
   const auto _model = model_of(expected, dimensions);
@@ -1185,6 +1187,8 @@ struct bounds {
   for (const auto& _term : _model.fitted) {
     columns.push_back(column_of(points, _term));
   }
+  const auto terms = columns.size();
+  columns.insert(columns.end(), extra.begin(), extra.end());
   assert(columns.size() + 1 < points.size());
   const auto expected_fit = least_squares(columns, values);
 
@@ -1199,13 +1203,34 @@ struct bounds {
       largest[i] = std::max(largest[i], point[i]);
     }
   }
-  const auto share = [&largest](const fit& _fit, const std::vector<term>& terms,
-                                std::size_t j) {
+  // The extra columns count at the measured point with the largest
+  // product of sizes.
+  const auto largest_index = static_cast<std::size_t>(
+      std::ranges::max_element(points, {},
+                               [](const std::vector<double>& point) {
+                                 return std::accumulate(point.begin(),
+                                                        point.end(), 1.0,
+                                                        std::multiplies{});
+                               }) -
+      points.begin());
+  // The share of coefficient j of a fit of the fitted terms, the extra
+  // columns and then the challenger, if any.
+  const auto share = [&](const fit& _fit, const std::optional<term>& challenger,
+                         std::size_t j) {
+    const auto value = [&](std::size_t k) {
+      if (k < terms) {
+        return value_at(largest, _model.fitted[k]);
+      }
+      if (k < terms + extra.size()) {
+        return extra[k - terms][largest_index];
+      }
+      return value_at(largest, *challenger);
+    };
     auto total = 0.0;
-    for (auto k = std::size_t{0}; k != terms.size(); ++k) {
-      total += _fit.coefficients[k] * value_at(largest, terms[k]);
+    for (auto k = std::size_t{0}; k != _fit.coefficients.size(); ++k) {
+      total += _fit.coefficients[k] * value(k);
     }
-    return _fit.coefficients[j] * value_at(largest, terms[j]) / total;
+    return _fit.coefficients[j] * value(j) / total;
   };
 
   const auto challenger_level = level_of(_model.challengers.size());
@@ -1213,14 +1238,12 @@ struct bounds {
   for (const auto& challenger : _model.challengers) {
     auto with_challenger = columns;
     with_challenger.push_back(column_of(points, challenger));
-    auto terms = _model.fitted;
-    terms.push_back(challenger);
     const auto challenger_fit = least_squares(with_challenger, values);
     if (challenger_fit.coefficients.back() <= 0.0) {
       continue;
     }
-    const auto challenger_share =
-        share(challenger_fit, terms, terms.size() - 1);
+    const auto challenger_share = share(challenger_fit, challenger,
+                                        challenger_fit.coefficients.size() - 1);
     const auto probability =
         improvement_probability(challenger_fit, expected_fit, _noise);
     // The challenger reported is the one that fits best among those that
@@ -1246,7 +1269,7 @@ struct bounds {
     without.erase(without.begin() + static_cast<std::ptrdiff_t>(j));
     const auto without_fit = least_squares(without, values);
     if (expected_fit.coefficients[j] <= 0.0 or
-        share(expected_fit, _model.fitted, j) < minimum_share or
+        share(expected_fit, std::nullopt, j) < minimum_share or
         improvement_probability(expected_fit, without_fit, _noise) >=
             expected_level) {
       result.lower = false;
@@ -1292,11 +1315,12 @@ inline constexpr auto decision_power = 0.9;
 /// probability decision_power.
 [[nodiscard]] inline auto decidable(
     const std::vector<std::vector<double>>& points,
-    const std::vector<term>& expected) -> bool {
+    const std::vector<term>& expected,
+    std::span<const std::vector<double>> extra = {}) -> bool {
   assert(not points.empty());
   const auto dimensions = points.front().size();
   const auto _model = model_of(expected, dimensions);
-  if (_model.fitted.size() + 1 >= points.size()) {
+  if (_model.fitted.size() + extra.size() + 1 >= points.size()) {
     return false;
   }
   auto largest = points.front();
@@ -1324,6 +1348,7 @@ inline constexpr auto decision_power = 0.9;
     for (const auto& _term : fitted) {
       columns.push_back(column_of(points, _term));
     }
+    columns.insert(columns.end(), extra.begin(), extra.end());
     const auto needed =
         normal_quantile(level) + normal_quantile(1.0 - decision_power);
     return least_squares(columns, values).squares / noise_squares >=
@@ -1355,6 +1380,367 @@ inline constexpr auto decision_power = 0.9;
     }
   }
   return true;
+}
+
+/// How a computation reaches its records, which decides the misses of a
+/// level of memory past its breakpoint with least recently used
+/// replacement: each record as likely, as in hashed lookups, repeated
+/// scans, or searches that halve their range, as binary search, tree
+/// search and quicksort.
+enum class access_pattern { uniform, cyclic, halving };
+
+[[nodiscard]] constexpr auto to_string(access_pattern _pattern)
+    -> std::string_view {
+  switch (_pattern) {
+    case access_pattern::uniform:
+      return "uniform";
+    case access_pattern::cyclic:
+      return "cyclic";
+    case access_pattern::halving:
+      return "halving";
+  }
+  return "";
+}
+
+/// A dynamic table that grows by a factor when full and copies its
+/// records each time, as in Cormen, Leiserson, Rivest and Stein, section
+/// 17.4, with the factors to choose among.
+struct table_expansion {
+  std::vector<double> factors{1.5, 2.0};
+};
+
+/// A periodic fluctuation of period 1 in the logarithm of N to a base,
+/// as Flajolet and Golin found in mergesort, fitted by the sine and
+/// cosine of each harmonic up to harmonics.
+struct fourier_fluctuation {
+  double base = 2.0;
+  std::size_t harmonics = 1;
+};
+
+/// The model of the cost of a call: the expected terms, the first of
+/// which leads, with the terms they dominate, any periodic fluctuations,
+/// and the access pattern of its memory terms, one for each level of
+/// memory, if any.
+struct cost_model {
+  std::vector<term> expected{};
+  std::optional<table_expansion> expansion{};
+  std::optional<fourier_fluctuation> fluctuation{};
+  std::optional<access_pattern> access{};
+};
+
+/// The records a table that grows from capacity 1 by factor, to at least
+/// one more, copies in reaching n records: the sum of its capacities
+/// below n.
+[[nodiscard]] inline auto expansion_copies(double n, double factor) -> double {
+  auto capacity = 1.0;
+  auto copies = 0.0;
+  while (capacity < n) {
+    copies += capacity;
+    capacity = std::max(capacity + 1.0, std::floor(capacity * factor));
+  }
+  return copies;
+}
+
+/// The misses of a call of n records past a level's breakpoint psi, in
+/// units of the leading term's value at n: the leading term times 1 -
+/// psi / n for uniform access, the leading term for cyclic access, and
+/// the leading term over log2 n times log2(n / psi) for halving access.
+/// Below psi there are none.
+[[nodiscard]] inline auto misses(access_pattern _pattern, double n, double psi,
+                                 double leading) -> double {
+  if (n <= psi) {
+    return 0.0;
+  }
+  switch (_pattern) {
+    case access_pattern::uniform:
+      return leading * (1.0 - psi / n);
+    case access_pattern::cyclic:
+      return leading;
+    case access_pattern::halving:
+      return leading / std::log2(n) * std::log2(n / psi);
+  }
+  return 0.0;
+}
+
+/// The F with probability p that a variable with the F distribution of
+/// numerator and denominator degrees of freedom exceeds it, by bisection
+/// on f_tail.
+[[nodiscard]] inline auto f_quantile(double p, double numerator,
+                                     double denominator) -> double {
+  assert(p > 0.0 and p < 1.0);
+  auto low = 0.0;
+  auto high = 1.0;
+  while (f_tail(high, numerator, denominator) > p) {
+    high *= 2.0;
+  }
+  for (auto i = 0; i != 200; ++i) {
+    const auto middle = (low + high) / 2.0;
+    if (f_tail(middle, numerator, denominator) > p) {
+      low = middle;
+    } else {
+      high = middle;
+    }
+  }
+  return (low + high) / 2.0;
+}
+
+/// The range in which a level's breakpoint may lie, in records: at most
+/// the level's memory over the bytes of a record, since a structure
+/// keeps at least its records.
+struct breakpoint_bounds {
+  double lower{};
+  double upper{};
+};
+
+/// A level's breakpoint psi, the N at which it fills, with its interval,
+/// or none when the fit puts it at a bound or with a negative
+/// coefficient, and so does not identify it.
+struct breakpoint {
+  std::optional<double> psi{};
+  double lower{};
+  double upper{};
+};
+
+/// A fit of a cost model: the least squares fit at the breakpoints, the
+/// breakpoint of each level fitted, the factor of the table expansion
+/// chosen, and the columns of the fluctuations and the memory terms,
+/// which a check fits beside the expected terms.
+struct cost_fit {
+  fit linear{};
+  std::vector<breakpoint> breakpoints{};
+  std::optional<double> growth_factor{};
+  std::vector<std::vector<double>> extra_columns{};
+};
+
+/// The most levels a fit chooses when the levels are not given: free
+/// hinges in a convex sum could take up a challenger.
+inline constexpr auto most_estimated_levels = std::size_t{3};
+
+/// Fits a cost model to values at one-size points, sizes in increasing
+/// order.  The table expansion's factor is the one with the smaller
+/// squares.  Each level's breakpoint is searched over the geometric
+/// means of neighbouring sizes within its bounds, the profile, level by
+/// level and then again with the others at theirs, where its term's
+/// coefficient is at least 0.  A breakpoint whose best candidate is the
+/// first or last within its bounds, or whose term does not improve the
+/// fit significantly at level_of the number of candidates, is not
+/// identified, and its term left out: a breakpoint exists only if its
+/// term does, so that searching it finds an improvement by chance at
+/// some candidate (Davies).  Its interval is the candidates whose
+/// squares stay within those of the best times 1 + F / (n - p), F at
+/// significance_level, as for nonlinear least squares (Bates and
+/// Watts).  With no bounds, the fit adds levels between the smallest and
+/// largest size one at a time, up to most_estimated_levels, while every
+/// level is identified, as in the sequential tests of Bai and Perron.
+[[nodiscard]] inline auto fit_cost(const cost_model& _model,
+                                   std::span<const double> sizes,
+                                   std::span<const double> values,
+                                   std::span<const breakpoint_bounds> bounds,
+                                   const noise& _noise = {}) -> cost_fit {
+  assert(not _model.expected.empty() and sizes.size() == values.size());
+  const auto n = sizes.size();
+  auto points = std::vector<std::vector<double>>{};
+  for (const auto size : sizes) {
+    points.push_back({size});
+  }
+  auto base = std::vector<std::vector<double>>{};
+  for (const auto& _term : model_of(_model.expected, 1).fitted) {
+    base.push_back(column_of(points, _term));
+  }
+  const auto leading = column_of(points, _model.expected.front());
+
+  auto result = cost_fit{};
+  auto extra = std::vector<std::vector<double>>{};
+  if (_model.expansion) {
+    auto best = std::numeric_limits<double>::infinity();
+    auto best_column = std::vector<double>{};
+    for (const auto factor : _model.expansion->factors) {
+      auto column = std::vector<double>{};
+      for (const auto size : sizes) {
+        column.push_back(expansion_copies(size, factor));
+      }
+      auto columns = base;
+      columns.push_back(column);
+      if (const auto squares = least_squares(columns, values).squares;
+          squares < best) {
+        best = squares;
+        best_column = column;
+        result.growth_factor = factor;
+      }
+    }
+    extra.push_back(best_column);
+  }
+  if (_model.fluctuation) {
+    constexpr auto two_pi = 2.0 * std::numbers::pi;
+    for (auto k = std::size_t{1}; k <= _model.fluctuation->harmonics; ++k) {
+      auto sine = std::vector<double>{};
+      auto cosine = std::vector<double>{};
+      for (auto i = std::size_t{0}; i != n; ++i) {
+        const auto phase = two_pi * static_cast<double>(k) *
+                           std::log(sizes[i]) /
+                           std::log(_model.fluctuation->base);
+        sine.push_back(leading[i] * std::sin(phase));
+        cosine.push_back(leading[i] * std::cos(phase));
+      }
+      extra.push_back(sine);
+      extra.push_back(cosine);
+    }
+  }
+
+  const auto columns_with = [&](std::span<const std::vector<double>> memory) {
+    auto columns = base;
+    columns.insert(columns.end(), extra.begin(), extra.end());
+    columns.insert(columns.end(), memory.begin(), memory.end());
+    return columns;
+  };
+  const auto memory_column = [&](double psi) {
+    auto column = std::vector<double>{};
+    for (auto i = std::size_t{0}; i != n; ++i) {
+      column.push_back(misses(*_model.access, sizes[i], psi, leading[i]));
+    }
+    return column;
+  };
+  const auto candidates_within = [&](const breakpoint_bounds& range) {
+    auto candidates = std::vector<double>{};
+    for (auto i = std::size_t{1}; i < n; ++i) {
+      const auto candidate = std::sqrt(sizes[i - 1] * sizes[i]);
+      if (candidate >= range.lower and candidate <= range.upper) {
+        candidates.push_back(candidate);
+      }
+    }
+    return candidates;
+  };
+
+  // The fit with the levels of bounds: the breakpoints, the squares and
+  // the memory columns of those identified.
+  struct levels_fit {
+    std::vector<breakpoint> breakpoints{};
+    std::vector<std::vector<double>> memory{};
+    fit linear{};
+  };
+  const auto fit_levels = [&](std::span<const breakpoint_bounds> ranges) {
+    auto psis = std::vector<std::optional<double>>(ranges.size());
+    const auto fit_at = [&](const std::vector<std::optional<double>>& at) {
+      auto memory = std::vector<std::vector<double>>{};
+      for (const auto& psi : at) {
+        if (psi) {
+          memory.push_back(memory_column(*psi));
+        }
+      }
+      return least_squares(columns_with(memory), values);
+    };
+    const auto nonnegative = [&](const fit& _fit) {
+      return std::ranges::all_of(
+          std::span{_fit.coefficients}.last(
+              static_cast<std::size_t>(std::ranges::count_if(
+                  psis, [](const auto& psi) { return psi.has_value(); }))),
+          [](double coefficient) { return coefficient >= 0.0; });
+    };
+    auto result_breakpoints = std::vector<breakpoint>(ranges.size());
+    for (auto pass = 0; pass != 2; ++pass) {
+      for (auto j = std::size_t{0}; j != ranges.size(); ++j) {
+        auto range = ranges[j];
+        // The breakpoints stay in order of their levels.
+        for (auto earlier = j; earlier-- != 0;) {
+          if (psis[earlier]) {
+            range.lower = std::max(range.lower, *psis[earlier]);
+            break;
+          }
+        }
+        for (auto later = j + 1; later < ranges.size(); ++later) {
+          if (psis[later]) {
+            range.upper = std::min(range.upper, *psis[later]);
+            break;
+          }
+        }
+        const auto candidates = candidates_within(range);
+        auto squares = std::vector<double>(
+            candidates.size(), std::numeric_limits<double>::infinity());
+        for (auto c = std::size_t{0}; c != candidates.size(); ++c) {
+          psis[j] = candidates[c];
+          if (const auto _fit = fit_at(psis); nonnegative(_fit)) {
+            squares[c] = _fit.squares;
+          }
+        }
+        psis[j].reset();
+        result_breakpoints[j] = breakpoint{};
+        if (candidates.empty()) {
+          continue;
+        }
+        const auto best = static_cast<std::size_t>(
+            std::ranges::min_element(squares) - squares.begin());
+        if (not std::isfinite(squares[best]) or best == 0 or
+            best + 1 == candidates.size()) {
+          continue;
+        }
+        // A breakpoint searched over the candidates improves the fit by
+        // chance at one of them, so its term counts only when it is
+        // significant at the level divided among them.
+        const auto without = fit_at(psis);
+        psis[j] = candidates[best];
+        const auto _fit = fit_at(psis);
+        if (improvement_probability(_fit, without, _noise) >=
+            level_of(candidates.size())) {
+          psis[j].reset();
+          continue;
+        }
+        const auto freedom =
+            static_cast<double>(n) - static_cast<double>(_fit.parameters) - 1.0;
+        const auto allowed =
+            freedom < 1.0
+                ? squares[best]
+                : squares[best] *
+                      (1.0 +
+                       f_quantile(significance_level, 1.0, freedom) / freedom);
+        auto low = best;
+        while (low != 0 and squares[low - 1] <= allowed) {
+          --low;
+        }
+        auto high = best;
+        while (high + 1 != candidates.size() and squares[high + 1] <= allowed) {
+          ++high;
+        }
+        result_breakpoints[j] = breakpoint{.psi = candidates[best],
+                                           .lower = candidates[low],
+                                           .upper = candidates[high]};
+      }
+    }
+    auto memory = std::vector<std::vector<double>>{};
+    for (const auto& psi : psis) {
+      if (psi) {
+        memory.push_back(memory_column(*psi));
+      }
+    }
+    return levels_fit{.breakpoints = result_breakpoints,
+                      .memory = memory,
+                      .linear = least_squares(columns_with(memory), values)};
+  };
+
+  auto chosen = levels_fit{.linear = least_squares(columns_with({}), values)};
+  if (_model.access and not bounds.empty()) {
+    chosen = fit_levels(bounds);
+  } else if (_model.access) {
+    // One more level at a time, while every level is identified.
+    for (auto levels = std::size_t{1}; levels <= most_estimated_levels;
+         ++levels) {
+      const auto ranges = std::vector<breakpoint_bounds>(
+          levels, {.lower = sizes.front(), .upper = sizes.back()});
+      auto candidate = fit_levels(ranges);
+      if (std::ranges::count_if(candidate.breakpoints,
+                                [](const breakpoint& point) {
+                                  return point.psi.has_value();
+                                }) != static_cast<std::ptrdiff_t>(levels)) {
+        break;
+      }
+      chosen = std::move(candidate);
+    }
+  }
+  result.linear = chosen.linear;
+  result.breakpoints = chosen.breakpoints;
+  result.extra_columns = extra;
+  result.extra_columns.insert(result.extra_columns.end(), chosen.memory.begin(),
+                              chosen.memory.end());
+  return result;
 }
 
 /// The segments of a one-size measurement, as in segmented regression:
