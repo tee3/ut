@@ -1503,13 +1503,15 @@ struct breakpoint {
 
 /// A fit of a cost model: the least squares fit at the breakpoints, the
 /// breakpoint of each level fitted, the factor of the table expansion
-/// chosen, and the columns of the fluctuations and the memory terms,
-/// which a check fits beside the expected terms.
+/// chosen, the columns of the fluctuations and the memory terms, which a
+/// check fits beside the expected terms, and the fitted value at each
+/// size.
 struct cost_fit {
   fit linear{};
   std::vector<breakpoint> breakpoints{};
   std::optional<double> growth_factor{};
   std::vector<std::vector<double>> extra_columns{};
+  std::vector<double> fitted{};
 };
 
 /// The most levels a fit chooses when the levels are not given: free
@@ -1733,6 +1735,13 @@ inline constexpr auto most_estimated_levels = std::size_t{3};
         break;
       }
       chosen = std::move(candidate);
+    }
+  }
+  const auto columns = columns_with(chosen.memory);
+  result.fitted.assign(n, 0.0);
+  for (auto k = std::size_t{0}; k != columns.size(); ++k) {
+    for (auto i = std::size_t{0}; i != n; ++i) {
+      result.fitted[i] += chosen.linear.coefficients[k] * columns[k][i];
     }
   }
   result.linear = chosen.linear;
@@ -2397,7 +2406,7 @@ struct scaling {
   std::vector<std::string_view> tag{};
   bound kind{};
   ut::limits limits{};
-  std::vector<complexity::term> expected{};
+  complexity::cost_model model{};
   benchmark_options options{};
 
   template <class F>
@@ -2540,105 +2549,104 @@ struct scaling {
   }
 
   /// Checks values measured at points, logs what was found and returns
-  /// whether the bound holds.  With one size, the check runs within each
-  /// segment of complexity::segments_of that could decide it, anomalies
-  /// included, and the bound holds when it holds in every such segment.
+  /// whether the bound holds.  With one size, the check fits the cost
+  /// model beside the expected terms, its memory terms only where
+  /// with_memory, since a level of memory changes the time of an
+  /// instruction and not their number.  Each level's breakpoint lies
+  /// below its memory over the bytes of a record, where the limits give
+  /// them, and is free otherwise.
   [[nodiscard]] auto decide(std::string_view quantity,
                             const std::vector<std::vector<std::size_t>>& at,
                             const std::vector<std::vector<double>>& samples,
                             std::span<const double> values,
-                            std::ostringstream& line,
+                            std::span<const memory_level> levels,
+                            bool with_memory, std::ostringstream& line,
                             std::ostringstream& table) const -> bool {
     const auto _noise = complexity::noise_of_medians(samples);
     line << ", " << quantity << ' ';
     line.precision(2);
     const auto points = real_points(at);
     if (limits.max_input_size.size() != 1) {
-      const auto found = complexity::check(points, values, expected, _noise);
+      const auto found =
+          complexity::check(points, values, model.expected, _noise);
       report(found, line);
       write_table(quantity, at, samples, values, {}, table);
       return passes(found);
     }
 
-    const auto found_segments =
-        complexity::segments_of(points, values, expected, _noise);
-    const auto& starts = found_segments.starts;
-    const auto& anomalies = found_segments.anomalies;
-    line << starts.size() << (starts.size() == 1 ? " segment" : " segments");
-    auto passed = true;
-    auto decided = false;
-    for (auto k = std::size_t{0}; k != starts.size(); ++k) {
-      const auto begin = starts[k];
-      const auto end = k + 1 == starts.size() ? at.size() : starts[k + 1];
-      auto segment_points = std::vector<std::vector<double>>{};
-      auto segment_values = std::vector<double>{};
-      for (auto i = begin; i != end; ++i) {
-        segment_points.push_back(points[i]);
-        segment_values.push_back(values[i]);
-      }
-      line << " [" << size_text(at[begin].front()) << " to "
-           << size_text(at[end - 1].front()) << ": ";
-      if (not complexity::decidable(segment_points, expected)) {
-        line << "too narrow to decide]";
-        continue;
-      }
-      const auto found =
-          complexity::check(segment_points, segment_values, expected, _noise);
-      report(found, line);
-      line << "]";
-      decided = true;
-      passed = passes(found) and passed;
-    }
-    if (not anomalies.empty()) {
-      line << ", anomalies at";
-      for (const auto i : anomalies) {
-        line << ' ' << at[i].front();
-      }
-    }
     auto sizes = std::vector<double>{};
     for (const auto& point : at) {
       sizes.push_back(static_cast<double>(point.front()));
     }
-    // Each change point's N, with the bytes of its records where the
-    // limits give the record's bytes.
-    for (const auto N : change_points_of(sizes, starts)) {
-      line << ", change point at N "
-           << static_cast<std::uint64_t>(std::round(N));
-      if (not limits.record_bytes.empty()) {
-        line << " ("
-             << bytes_text(N * static_cast<double>(limits.record_bytes.front()))
-             << ')';
+    auto cost = model;
+    if (not with_memory) {
+      cost.access.reset();
+    }
+    auto bounds = std::vector<complexity::breakpoint_bounds>{};
+    if (cost.access and not limits.record_bytes.empty()) {
+      for (const auto& level : levels) {
+        bounds.push_back(
+            {.lower = sizes.front(),
+             .upper = static_cast<double>(level.memory_bytes) /
+                      static_cast<double>(limits.record_bytes.front())});
+      }
+    }
+    const auto found_cost =
+        complexity::fit_cost(cost, sizes, values, bounds, _noise);
+    if (not complexity::decidable(points, model.expected,
+                                  found_cost.extra_columns)) {
+      line << "cannot decide with the terms of the model";
+      write_table(quantity, at, samples, values, found_cost.fitted, table);
+      return false;
+    }
+    const auto found = complexity::check(points, values, model.expected, _noise,
+                                         found_cost.extra_columns);
+    report(found, line);
+    if (found_cost.growth_factor) {
+      line << ", table expansion by " << *found_cost.growth_factor;
+    }
+    if (cost.fluctuation) {
+      line << ", fluctuation in log" << cost.fluctuation->base << " N";
+    }
+    // Each level's breakpoint, its interval and, where the level is
+    // given, the bytes the structure keeps for each record.
+    for (auto k = std::size_t{0}; k != found_cost.breakpoints.size(); ++k) {
+      const auto& point = found_cost.breakpoints[k];
+      line << (bounds.empty() ? ", level " : ", M") << k + 1;
+      if (not point.psi) {
+        line << " not identified";
+        continue;
+      }
+      line << " breakpoint at N " << static_cast<std::uint64_t>(*point.psi)
+           << " (" << static_cast<std::uint64_t>(point.lower) << " to "
+           << static_cast<std::uint64_t>(point.upper) << ')';
+      if (not bounds.empty()) {
+        line << ", " << static_cast<double>(levels[k].memory_bytes) / *point.psi
+             << " bytes per record";
       }
     }
     line << ", slope " << complexity::slope(sizes, values);
-    if (not decided) {
-      line << ", no segment can decide";
-    }
-    write_table(quantity, at, samples, values, found_segments, table);
-    return decided and passed;
+    write_table(quantity, at, samples, values, found_cost.fitted, table);
+    return passes(found);
   }
 
-  /// Writes a row for each point: its sizes, with bytes when the limits
-  /// give them, the samples, their minimum and median, and the deviation
-  /// of the samples relative to the median, as 1.4826 median absolute
-  /// deviations.  With segments, the row adds the point's segment,
-  /// counted from 1, the value of the segment's fit and the residual
-  /// relative to
-  /// it, and marks an anomaly.
+  /// Writes a row for each point: its sizes, the samples, their minimum
+  /// and median, and the deviation of the samples relative to the median,
+  /// as 1.4826 median absolute deviations.  With fitted values, the row
+  /// adds the point's fitted value and the residual relative to it.
   void write_table(std::string_view quantity,
                    const std::vector<std::vector<std::size_t>>& at,
                    const std::vector<std::vector<double>>& samples,
                    std::span<const double> values,
-                   const std::optional<complexity::segments>& found_segments,
+                   std::span<const double> fitted,
                    std::ostringstream& table) const {
     table << quantity << ":\n";
     table << (at.front().size() == 1 ? "size" : "sizes")
           << "\tsamples\tminimum\tmedian\tdeviation";
-    if (found_segments) {
-      table << "\tsegment\tfitted\tresidual\tanomaly";
+    if (not fitted.empty()) {
+      table << "\tfitted\tresidual";
     }
     table << '\n';
-    auto segment = std::size_t{0};
     for (auto i = std::size_t{0}; i != at.size(); ++i) {
       for (auto j = std::size_t{0}; j != at[i].size(); ++j) {
         table << (j == 0 ? "" : " ")
@@ -2658,28 +2666,13 @@ struct scaling {
       table.precision(1);
       table << 148.26 * median(std::span<const double>{deviations}) / values[i]
             << '%';
-      if (found_segments) {
-        const auto& starts = found_segments->starts;
-        if (segment + 1 != starts.size() and i == starts[segment + 1]) {
-          ++segment;
-        }
-        const auto fitted = found_segments->fitted[i];
-        table << '\t' << segment + 1 << '\t';
-        if (fitted == 0.0) {
-          table << "-\t-";
-        } else {
-          table.unsetf(std::ios::floatfield);
-          table.precision(6);
-          table << fitted << '\t';
-          table.setf(std::ios::fixed);
-          table.precision(1);
-          table << 100.0 * (values[i] / fitted - 1.0) << '%';
-        }
-        table << '\t'
-              << (std::ranges::find(found_segments->anomalies, i) ==
-                          found_segments->anomalies.end()
-                      ? ""
-                      : "yes");
+      if (not fitted.empty()) {
+        table.unsetf(std::ios::floatfield);
+        table.precision(6);
+        table << '\t' << fitted[i] << '\t';
+        table.setf(std::ios::fixed);
+        table.precision(1);
+        table << 100.0 * (values[i] / fitted[i] - 1.0) << '%';
       }
       table << '\n';
     }
@@ -2763,7 +2756,7 @@ struct scaling {
     const auto growth = [&](const std::vector<std::size_t>& point) {
       const auto at_point = std::vector<double>(point.begin(), point.end());
       auto result = 0.0;
-      for (const auto& _term : expected) {
+      for (const auto& _term : model.expected) {
         result += complexity::value_at(at_point, _term) /
                   complexity::value_at(first, _term);
       }
@@ -2815,7 +2808,7 @@ struct scaling {
       measured_reference = calibrate(reference);
     }
     const auto at = design_points(sizes);
-    if (not complexity::decidable(real_points(at), expected)) {
+    if (not complexity::decidable(real_points(at), model.expected)) {
       auto line = std::ostringstream{};
       line << name << ": cannot decide within the limits, up to";
       for (const auto& list : sizes) {
@@ -2953,7 +2946,8 @@ struct scaling {
       }
     }
     auto table = std::ostringstream{};
-    auto passed = decide("times", at, time_samples, times, line, table);
+    auto passed =
+        decide("times", at, time_samples, times, *levels, true, line, table);
     // A point whose times still change over the run measures no steady
     // state, such as lookups that have not yet reached every key.  Every
     // point's trend is compared, and its shifts between stages.
@@ -2996,7 +2990,7 @@ struct scaling {
     }
     if (counted) {
       passed = decide("instructions", at, instruction_samples, instructions,
-                      line, table) and
+                      *levels, false, line, table) and
                passed;
     } else {
       line << ", counters unavailable";
@@ -3023,7 +3017,16 @@ struct scaling_literal {
     return scaling{.name = name,
                    .kind = kind,
                    .limits = std::move(_limits),
-                   .expected = {complexity::term{terms}...}};
+                   .model = {.expected = {complexity::term{terms}...}}};
+  }
+
+  [[nodiscard]] auto operator()(ut::limits _limits,
+                                complexity::cost_model _model) const
+      -> scaling {
+    return scaling{.name = name,
+                   .kind = kind,
+                   .limits = std::move(_limits),
+                   .model = std::move(_model)};
   }
 };
 }  // namespace detail

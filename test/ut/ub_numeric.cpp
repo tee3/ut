@@ -29,10 +29,13 @@ ut::suite<"numeric"> tests = [] {
   // factor of about 3000, and 32 MB to 1 GB is a factor of 32, so the test
   // cannot decide.  Deciding it would take more memory than a test
   // should, so it runs only on request.
-  tag("long") / "accumulate"_theta(limits{.min_input_size = {1 << 23},
-                                          .max_input_size = {1 << 28},
-                                          .record_bytes = {sizeof(int)}},
-                                   complexity::linear) =
+  tag("long") /
+      "accumulate"_theta(limits{.min_input_size = {1 << 23},
+                                .max_input_size = {1 << 28},
+                                .record_bytes = {sizeof(int)}},
+                         complexity::cost_model{
+                             .expected = {complexity::linear},
+                             .access = complexity::access_pattern::cyclic}) =
       [values = std::make_shared<const std::vector<int>>(std::size_t{1} << 28,
                                                          1)](std::size_t n) {
         return [values, n] {

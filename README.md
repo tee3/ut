@@ -2084,6 +2084,10 @@ namespace boost::inline ext::ut::inline v2_3_1 {
     /**
      * @example "name"_theta(limits{.max_input_size = {1 << 20}}, complexity::linear) =
      *              [](std::size_t n) { return [n] { return f(n); }; };
+     * @example "name"_theta(limits{...},
+     *              complexity::cost_model{.expected = {complexity::logarithmic},
+     *                                     .access = complexity::access_pattern::halving}) =
+     *              [](std::size_t n) { return [n] { return f(n); }; };
      */
     [[nodiscard]] auto operator""_omicron(const char*, std::size_t); /// at most
     [[nodiscard]] auto operator""_omega(const char*, std::size_t);   /// at least

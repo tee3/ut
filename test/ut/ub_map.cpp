@@ -30,19 +30,21 @@ ut::suite<"map"> tests = [] {
       limits{
           .max_input_size = {std::size_t{1} << 34},
           .record_bytes = {sizeof(std::pair<const std::size_t, std::size_t>)}},
-      complexity::logarithmic) = [](std::size_t n) {
-    auto values = std::map<std::size_t, std::size_t>{};
-    for (auto i = std::size_t{0}; i != n; ++i) {
-      values.emplace(i, i);
-    }
-    auto engine = inputs::random_engine();
-    return inputs::steady_state(
-        [values = std::move(values),
-         keys = inputs::successful_searches(n, engine)]() mutable {
-          return values.find(keys.next())->second;
-        },
-        n);
-  };
+      complexity::cost_model{.expected = {complexity::logarithmic},
+                             .access = complexity::access_pattern::halving}) =
+      [](std::size_t n) {
+        auto values = std::map<std::size_t, std::size_t>{};
+        for (auto i = std::size_t{0}; i != n; ++i) {
+          values.emplace(i, i);
+        }
+        auto engine = inputs::random_engine();
+        return inputs::steady_state(
+            [values = std::move(values),
+             keys = inputs::successful_searches(n, engine)]() mutable {
+              return values.find(keys.next())->second;
+            },
+            n);
+      };
 };
 }  // namespace
 

@@ -23,9 +23,12 @@ ut::suite<"cstdlib"> tests = [] {
   // The memory limit and max_test_duration, not max_input_size, stop
   // the input sizes of these tests.
 
-  "qsort"_theta(limits{.max_input_size = {std::size_t{1} << 34},
-                       .record_bytes = {sizeof(int)}},
-                complexity::linearithmic) = [](std::size_t n) {
+  "qsort"_theta(
+      limits{.max_input_size = {std::size_t{1} << 34},
+             .record_bytes = {sizeof(int)}},
+      complexity::cost_model{
+          .expected = {complexity::linearithmic},
+          .access = complexity::access_pattern::halving}) = [](std::size_t n) {
     auto engine = inputs::random_engine();
     return
         [permutations = inputs::random_permutations<int>{n, engine}]() mutable {

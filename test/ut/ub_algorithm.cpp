@@ -30,9 +30,12 @@ ut::suite<"algorithm"> tests = [] {
   // KB first-level data cache every element costs the same.  Beyond it,
   // on an Apple M1 Max, the cost of each level of a search grew with the
   // size: lower_bound to 65536 elements left a residual of 17 % to log N.
-  "lower_bound"_theta(limits{.max_input_size = {std::size_t{1} << 34},
-                             .record_bytes = {sizeof(std::uint64_t)}},
-                      complexity::logarithmic) = [](std::size_t n) {
+  "lower_bound"_theta(
+      limits{.max_input_size = {std::size_t{1} << 34},
+             .record_bytes = {sizeof(std::uint64_t)}},
+      complexity::cost_model{
+          .expected = {complexity::logarithmic},
+          .access = complexity::access_pattern::halving}) = [](std::size_t n) {
     auto engine = inputs::random_engine();
     auto values = inputs::uniform_order_statistics<std::uint64_t>(n, engine);
     return [values = std::move(values),
@@ -43,9 +46,12 @@ ut::suite<"algorithm"> tests = [] {
     };
   };
 
-  "make_heap"_theta(limits{.max_input_size = {std::size_t{1} << 34},
-                           .record_bytes = {sizeof(int)}},
-                    complexity::linear) = [](std::size_t n) {
+  "make_heap"_theta(
+      limits{.max_input_size = {std::size_t{1} << 34},
+             .record_bytes = {sizeof(int)}},
+      complexity::cost_model{
+          .expected = {complexity::linear},
+          .access = complexity::access_pattern::cyclic}) = [](std::size_t n) {
     auto engine = inputs::random_engine();
     return
         [permutations = inputs::random_permutations<int>{n, engine}]() mutable {
@@ -55,9 +61,12 @@ ut::suite<"algorithm"> tests = [] {
         };
   };
 
-  "sort"_theta(limits{.max_input_size = {std::size_t{1} << 34},
-                      .record_bytes = {sizeof(int)}},
-               complexity::linearithmic) = [](std::size_t n) {
+  "sort"_theta(
+      limits{.max_input_size = {std::size_t{1} << 34},
+             .record_bytes = {sizeof(int)}},
+      complexity::cost_model{
+          .expected = {complexity::linearithmic},
+          .access = complexity::access_pattern::halving}) = [](std::size_t n) {
     auto engine = inputs::random_engine();
     return
         [permutations = inputs::random_permutations<int>{n, engine}]() mutable {

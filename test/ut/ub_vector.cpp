@@ -25,36 +25,42 @@ ut::suite<"vector"> tests = [] {
 
   // Amortized linear: push_back reallocates by a factor, so the copies
   // of all reallocations add up to a multiple of N.
-  "vector push_back"_theta(limits{.max_input_size = {std::size_t{1} << 34},
-                                  .record_bytes = {sizeof(std::size_t)}},
-                           complexity::linear) = [](std::size_t n) {
-    return [n] {
-      volatile auto source = std::size_t{1};
-      auto values = std::vector<std::size_t>{};
-      for (auto i = std::size_t{0}; i != n; ++i) {
-        values.push_back(std::size_t{source});
-      }
-      return values.size() + values.back();
-    };
-  };
+  "vector push_back"_theta(
+      limits{.max_input_size = {std::size_t{1} << 34},
+             .record_bytes = {sizeof(std::size_t)}},
+      complexity::cost_model{.expected = {complexity::linear},
+                             .expansion = complexity::table_expansion{},
+                             .access = complexity::access_pattern::cyclic}) =
+      [](std::size_t n) {
+        return [n] {
+          volatile auto source = std::size_t{1};
+          auto values = std::vector<std::size_t>{};
+          for (auto i = std::size_t{0}; i != n; ++i) {
+            values.push_back(std::size_t{source});
+          }
+          return values.size() + values.back();
+        };
+      };
 
   // Into memory allocated beforehand, every push_back takes the same
   // time: clear keeps the capacity, so no call allocates.
   "vector push_back, reserved"_theta(
       limits{.max_input_size = {std::size_t{1} << 34},
              .record_bytes = {sizeof(std::size_t)}},
-      complexity::linear) = [](std::size_t n) {
-    auto values = std::vector<std::size_t>{};
-    values.reserve(n);
-    return [n, values = std::move(values)]() mutable {
-      volatile auto source = std::size_t{1};
-      values.clear();
-      for (auto i = std::size_t{0}; i != n; ++i) {
-        values.push_back(std::size_t{source});
-      }
-      return values.size() + values.back();
-    };
-  };
+      complexity::cost_model{.expected = {complexity::linear},
+                             .access = complexity::access_pattern::cyclic}) =
+      [](std::size_t n) {
+        auto values = std::vector<std::size_t>{};
+        values.reserve(n);
+        return [n, values = std::move(values)]() mutable {
+          volatile auto source = std::size_t{1};
+          values.clear();
+          for (auto i = std::size_t{0}; i != n; ++i) {
+            values.push_back(std::size_t{source});
+          }
+          return values.size() + values.back();
+        };
+      };
 };
 }  // namespace
 
