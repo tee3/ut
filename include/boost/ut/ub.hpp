@@ -2223,26 +2223,41 @@ class random_permutations {
     return work_;
   }
 
+  /// The permutations, each copied in turn.
+  [[nodiscard]] auto size() const -> std::size_t {
+    return permutations_.size();
+  }
+
  private:
   std::vector<std::vector<T>> permutations_;
   std::vector<T> work_;
   std::size_t next_{};
 };
 
-/// f in a steady state (Georges, Buytaert and Eeckhout, Statistically
-/// rigorous Java performance evaluation, 2007): f after calls calls, its
-/// results kept, before anything is timed.  Searches of every key once
-/// each reach the whole container: without, samples of 1024 searches of
-/// 4194304 keys fell from 1482 ns to 56 ns over the run on an Apple M1
-/// Max.
+/// A function to measure and the calls that bring it to a steady state
+/// (Georges, Buytaert and Eeckhout, Statistically rigorous Java
+/// performance evaluation, 2007), which a scaling test returns for each
+/// point.  The test makes the calls, their results kept, before anything
+/// is timed.  Only the test knows the inputs its function goes through,
+/// so it states the calls: one pass over its inputs, or 0 for a function
+/// without any.  Searches of every key once each reach the whole
+/// container: without, samples of 1024 searches of 4194304 keys fell from
+/// 1482 ns to 56 ns over the run on an Apple M1 Max.
 template <class F>
-[[nodiscard]] auto steady_state(F f, std::size_t calls) -> F {
-  auto keeper = result_keeper<std::invoke_result_t<F&>>{};
-  for (auto i = std::size_t{0}; i != calls; ++i) {
-    keeper.keep(f);
-  }
-  return f;
-}
+struct steady_state {
+  steady_state(F _function, std::size_t _calls)
+      : function(std::move(_function)), calls(_calls) {}
+
+  F function;
+  std::size_t calls;
+};
+
+/// Whether T is a steady_state.
+template <class T>
+inline constexpr auto is_steady_state = false;
+
+template <class F>
+inline constexpr auto is_steady_state<steady_state<F>> = true;
 
 }  // namespace ub::inputs
 
@@ -2680,7 +2695,7 @@ struct scaling {
 
   template <class F>
   void run(F f) const {
-    const auto prepare = [&f](const std::vector<std::size_t>& point) {
+    const auto build = [&f](const std::vector<std::size_t>& point) {
       if constexpr (std::invocable<F&, std::size_t>) {
         return call(f, point, std::make_index_sequence<1>{});
       } else if constexpr (std::invocable<F&, std::size_t, std::size_t>) {
@@ -2691,6 +2706,21 @@ struct scaling {
       } else {
         return call(f, point, std::make_index_sequence<4>{});
       }
+    };
+    static_assert(
+        ub::inputs::is_steady_state<decltype(build(limits.max_input_size))>,
+        "a scaling test returns ub::inputs::steady_state(function, calls), "
+        "the function to measure and the calls that bring it to a steady "
+        "state");
+    // Each point's function is built and brought to its steady state.
+    const auto prepare = [&build](const std::vector<std::size_t>& point) {
+      auto built = build(point);
+      auto keeper =
+          result_keeper<std::invoke_result_t<decltype(built.function)&>>{};
+      for (auto i = std::size_t{0}; i != built.calls; ++i) {
+        keeper.keep(built.function);
+      }
+      return std::move(built.function);
     };
     using measured = decltype(prepare(limits.max_input_size));
     const auto levels = memory_levels();

@@ -2054,9 +2054,13 @@ namespace boost::inline ext::ut::inline v2_3_1 {
     auto uniform_order_statistics(std::size_t n, std::mt19937_64&)
         -> std::vector<T>;  // n uniform deviates, sorted
     template <std::integral T = int>
-    class random_permutations;  // next() copies the next into a buffer
+    class random_permutations;  // next() copies the next into a buffer, size()
     template <class F>
-    auto steady_state(F f, std::size_t calls) -> F;  // f after calls calls
+    struct steady_state {  // what a scaling test returns for each point
+      steady_state(F function, std::size_t calls);
+      F function;          // the function to measure
+      std::size_t calls;   // the calls made before timing: one pass over its inputs
+    };
   }
 
   enum class bound { omicron, omega, theta };
@@ -2083,11 +2087,11 @@ namespace boost::inline ext::ut::inline v2_3_1 {
 
     /**
      * @example "name"_theta(limits{.max_input_size = {1 << 20}}, complexity::linear) =
-     *              [](std::size_t n) { return [n] { return f(n); }; };
+     *              [](std::size_t n) { return ub::inputs::steady_state([n] { return f(n); }, 0); };
      * @example "name"_theta(limits{...},
      *              complexity::cost_model{.expected = {complexity::logarithmic},
      *                                     .access = complexity::access_pattern::halving}) =
-     *              [](std::size_t n) { return [n] { return f(n); }; };
+     *              [](std::size_t n) { return ub::inputs::steady_state([n] { return f(n); }, 0); };
      */
     [[nodiscard]] auto operator""_omicron(const char*, std::size_t); /// at most
     [[nodiscard]] auto operator""_omega(const char*, std::size_t);   /// at least

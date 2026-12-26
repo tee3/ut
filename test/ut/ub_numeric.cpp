@@ -16,6 +16,7 @@
 
 namespace ut = boost::ut;
 namespace complexity = boost::ut::complexity;
+namespace inputs = boost::ut::ub::inputs;
 
 namespace {
 ut::suite<"numeric"> tests = [] {
@@ -38,11 +39,13 @@ ut::suite<"numeric"> tests = [] {
                              .access = complexity::access_pattern::cyclic}) =
       [values = std::make_shared<const std::vector<int>>(std::size_t{1} << 28,
                                                          1)](std::size_t n) {
-        return [values, n] {
-          return std::accumulate(
-              values->begin(), values->begin() + static_cast<std::ptrdiff_t>(n),
-              0);
-        };
+        return inputs::steady_state(
+            [values, n] {
+              return std::accumulate(
+                  values->begin(),
+                  values->begin() + static_cast<std::ptrdiff_t>(n), 0);
+            },
+            0);
       };
 };
 }  // namespace

@@ -23,6 +23,7 @@
 
 namespace ut = boost::ut;
 namespace complexity = boost::ut::complexity;
+namespace inputs = boost::ut::ub::inputs;
 
 namespace {
 using ut::duration;
@@ -511,7 +512,7 @@ int main(int argc, const char** argv) {
         limits{.min_input_size = {64}, .max_input_size = {1 << 20}},
         complexity::constant) = [&prepared](std::size_t n) {
       prepared.push_back(n);
-      return [n] { return n; };
+      return inputs::steady_state([n] { return n; }, 0);
     };
     // Each size is prepared once to time a call as the sizes grow, and
     // then once more to be measured: m sizes take 2 m.  From 64, each
@@ -535,7 +536,7 @@ int main(int argc, const char** argv) {
         complexity::term{complexity::constant, complexity::constant}) =
         [&prepared](std::size_t n, std::size_t m) {
           prepared.push_back({n, m});
-          return [n, m] { return n + m; };
+          return inputs::steady_state([n, m] { return n + m; }, 0);
         };
     expect(not prepared.empty());
     expect(std::ranges::all_of(prepared, [](const auto& point) {
@@ -548,7 +549,7 @@ int main(int argc, const char** argv) {
     skip / "skipped"_theta(limits{.max_input_size = {1024}},
                            complexity::linear) = [&prepared](std::size_t n) {
       ++prepared;
-      return [n] { return n; };
+      return inputs::steady_state([n] { return n; }, 0);
     };
     expect(prepared == 0_ul);
   };

@@ -29,14 +29,16 @@ ut::suite<"deque"> tests = [] {
       complexity::cost_model{.expected = {complexity::linear},
                              .access = complexity::access_pattern::cyclic}) =
       [](std::size_t n) {
-        return [n] {
-          volatile auto source = std::size_t{1};
-          auto values = std::deque<std::size_t>{};
-          for (auto i = std::size_t{0}; i != n; ++i) {
-            values.push_back(std::size_t{source});
-          }
-          return values.size() + values.back();
-        };
+        return inputs::steady_state(
+            [n] {
+              volatile auto source = std::size_t{1};
+              auto values = std::deque<std::size_t>{};
+              for (auto i = std::size_t{0}; i != n; ++i) {
+                values.push_back(std::size_t{source});
+              }
+              return values.size() + values.back();
+            },
+            0);
       };
 };
 }  // namespace

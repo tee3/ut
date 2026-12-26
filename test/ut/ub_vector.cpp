@@ -32,14 +32,16 @@ ut::suite<"vector"> tests = [] {
                              .expansion = complexity::table_expansion{},
                              .access = complexity::access_pattern::cyclic}) =
       [](std::size_t n) {
-        return [n] {
-          volatile auto source = std::size_t{1};
-          auto values = std::vector<std::size_t>{};
-          for (auto i = std::size_t{0}; i != n; ++i) {
-            values.push_back(std::size_t{source});
-          }
-          return values.size() + values.back();
-        };
+        return inputs::steady_state(
+            [n] {
+              volatile auto source = std::size_t{1};
+              auto values = std::vector<std::size_t>{};
+              for (auto i = std::size_t{0}; i != n; ++i) {
+                values.push_back(std::size_t{source});
+              }
+              return values.size() + values.back();
+            },
+            0);
       };
 
   // Into memory allocated beforehand, every push_back takes the same
@@ -52,14 +54,18 @@ ut::suite<"vector"> tests = [] {
       [](std::size_t n) {
         auto values = std::vector<std::size_t>{};
         values.reserve(n);
-        return [n, values = std::move(values)]() mutable {
-          volatile auto source = std::size_t{1};
-          values.clear();
-          for (auto i = std::size_t{0}; i != n; ++i) {
-            values.push_back(std::size_t{source});
-          }
-          return values.size() + values.back();
-        };
+        // One call writes the memory reserved, which the computer may
+        // not provide until then.
+        return inputs::steady_state(
+            [n, values = std::move(values)]() mutable {
+              volatile auto source = std::size_t{1};
+              values.clear();
+              for (auto i = std::size_t{0}; i != n; ++i) {
+                values.push_back(std::size_t{source});
+              }
+              return values.size() + values.back();
+            },
+            1);
       };
 };
 }  // namespace

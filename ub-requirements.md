@@ -71,6 +71,23 @@ uses.  `boost::ut::sampler` does the calibration once and takes one
 sample at a time, and `boost::ut::measure` takes the samples in a
 row.
 
+A scaling test needs more.  Its function goes through inputs, such as
+the keys of its searches, and the calibration's calls reach only a few
+of them at a large size: without a pass over every key, samples of
+1024 searches of 4194304 keys fell from 1482 ns to 56 ns over the run
+on an Apple M1 Max.  Only the test knows its inputs, and every count
+the library could choose is wrong for some test.  A fixed time misses
+most keys of a large container, and one call for each input would
+sort 2^20 permutations where the test goes through 2^20 / N of them.
+So a scaling test returns `ub::inputs::steady_state(function, calls)`,
+the function to measure and the calls that bring it to a steady state
+(Georges, Buytaert and Eeckhout [29]), and the library makes the calls,
+their results kept, after building each point and before anything is
+timed.  The calls are one pass over the function's inputs, or 0 for a
+function without any.  A test that returns anything else does not
+compile.  The calibration, the samples until the minimum settles and
+the test of each point's trend check that the warm-up was enough.
+
 The report gives three numbers for each benchmark.  The minimum time
 per iteration is the estimate least disturbed by noise.  Chen and
 Revels recommend it because noise on a computer only ever adds time
@@ -164,9 +181,9 @@ using boost::ut::operator""_theta;
     boost::ut::limits{.max_input_size = {1 << 20}},
     boost::ut::complexity::logarithmic) = [&](std::size_t n) {
   auto geometry = make_geometry_system(n);
-  return [geometry, point] {
-    return geometry.find_containing_polyhedron(point);
-  };
+  return boost::ut::ub::inputs::steady_state(
+      [geometry, point] { return geometry.find_containing_polyhedron(point); },
+      0);
 };
 ```
 
@@ -174,7 +191,8 @@ using boost::ut::operator""_theta;
 `min_input_size` and `max_input_size`, for each input size of the
 computation, the n of O(n), and the longest the test may take,
 `max_test_duration`.  The assigned function receives an input size,
-prepares an input of that size, and returns the function to measure.
+prepares an input of that size, and returns the function to measure
+with the calls that bring it to a steady state, as Measurement says.
 Boost.UT measures the returned function as `_benchmark` does, so the
 preparation takes no part in the times.
 
@@ -745,8 +763,13 @@ multiply-add throughout.  Increments of a `volatile` counter do not
 do either.  A 2-deep loop of them took 0.6 ns per iteration at N = 256
 and 1.4 ns at the other sizes, and the test failed in 5 runs of 10.
 
-The lookups look up keys made before anything is timed.
-`std::map::find` and `std::unordered_map::find` take
+The lookups look up keys made before anything is timed, in a
+container built by inserting its keys in random order, the random
+permutation model of Knuth [30].  Inserted in increasing order, the
+nodes of a `std::map` lie in memory in the order of their keys, so the
+last steps of a search stay in a few blocks and pages, which no other
+order of insertion gives.  `std::map::find` and
+`std::unordered_map::find` take
 `successful_searches`, Knuth's successful searches with every key
 equally likely: every key of the container, in a new random order for
 each pass, as many searches as keys but at least 2^20 and at most
@@ -757,7 +780,13 @@ order of 16 to 1024 keys let `std::map::find` take 2.5 to 6.5 ns on an
 Apple M1 Max, against 10.5 to 33.5 ns over 2^20 lookups.  More would
 take more memory than the container.  `std::ranges::lower_bound`
 searches `uniform_order_statistics`, sorted uniform deviates, for
-`uniform_deviates`, any of which may fall between them.  A test only
+`uniform_deviates`, any of which may fall between them, after one pass
+over the deviates.  The deviates are almost never in the container,
+and that leaves the average as it is.  `lower_bound` takes the same
+number of steps whether or not it finds a member, and a deviate falls
+in each gap between the order statistics with the gap's width, whose
+mean is the same for every gap, so every search path is equally
+likely.  A test only
 measures, so the lookups are independent of each other, and a computer
 may run several at once.
 
@@ -879,3 +908,5 @@ because they work on compiled objects rather than on running code.
 26. Yi-Ching Yao, Estimating the number of change-points via Schwarz' criterion, Statistics and Probability Letters 6(3):181-189, 1988.
 27. Robert B. Davies, Hypothesis testing when a nuisance parameter is present only under the alternative, Biometrika 64(2):247-254, 1977.
 28. Jushan Bai and Pierre Perron, Estimating and testing linear models with multiple structural changes, Econometrica 66(1):47-78, 1998.
+29. Andy Georges, Dries Buytaert and Lieven Eeckhout, Statistically rigorous Java performance evaluation, OOPSLA 2007, https://doi.org/10.1145/1297027.1297033.
+30. Donald E. Knuth, The Art of Computer Programming, volume 3, Sorting and Searching, second edition, Addison-Wesley, 1998, section 6.2.2.
