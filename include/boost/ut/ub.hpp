@@ -1518,13 +1518,20 @@ struct cost_fit {
 /// hinges in a convex sum could take up a challenger.
 inline constexpr auto most_estimated_levels = std::size_t{3};
 
+/// The least share of the points beside a breakpoint: below it, above it
+/// and between it and the next, the trimming of Bai and Perron.  Near
+/// the edge of the sizes, a memory term covers almost every point and
+/// takes the place of the expected terms.
+inline constexpr auto trimming = 0.15;
+
 /// Fits a cost model to values at one-size points, sizes in increasing
 /// order.  The table expansion's factor is the one with the smaller
 /// squares.  Each level's breakpoint is searched over the geometric
 /// means of neighbouring sizes within its bounds, the profile, level by
 /// level and then again with the others at theirs, where its term's
-/// coefficient is at least 0.  A breakpoint whose best candidate is the
-/// first or last within its bounds, or whose term does not improve the
+/// coefficient is at least 0, and with trimming of the points beside it.
+/// A breakpoint whose best candidate is the first or last within its
+/// bounds and trimming, or whose term does not improve the
 /// fit significantly at level_of the number of candidates, is not
 /// identified, and its term left out: a breakpoint exists only if its
 /// term does, so that searching it finds an improvement by chance at
@@ -1602,9 +1609,21 @@ inline constexpr auto most_estimated_levels = std::size_t{3};
     }
     return column;
   };
-  const auto candidates_within = [&](const breakpoint_bounds& range) {
+  // The points beside a breakpoint, at least 1, and the points below a
+  // breakpoint.
+  const auto least = std::max(
+      std::size_t{1},
+      static_cast<std::size_t>(std::ceil(trimming * static_cast<double>(n))));
+  const auto below = [&](double psi) {
+    return static_cast<std::size_t>(std::ranges::lower_bound(sizes, psi) -
+                                    sizes.begin());
+  };
+  // The candidates within range with at least first and at most last
+  // points below them.
+  const auto candidates_within = [&](const breakpoint_bounds& range,
+                                     std::size_t first, std::size_t last) {
     auto candidates = std::vector<double>{};
-    for (auto i = std::size_t{1}; i < n; ++i) {
+    for (auto i = std::max(first, std::size_t{1}); i < n and i <= last; ++i) {
       const auto candidate = std::sqrt(sizes[i - 1] * sizes[i]);
       if (candidate >= range.lower and candidate <= range.upper) {
         candidates.push_back(candidate);
@@ -1641,21 +1660,24 @@ inline constexpr auto most_estimated_levels = std::size_t{3};
     auto result_breakpoints = std::vector<breakpoint>(ranges.size());
     for (auto pass = 0; pass != 2; ++pass) {
       for (auto j = std::size_t{0}; j != ranges.size(); ++j) {
-        auto range = ranges[j];
-        // The breakpoints stay in order of their levels.
+        // The breakpoints stay in order of their levels, with least
+        // points beside each.
+        auto first = least;
+        auto last = n - std::min(n, least);
         for (auto earlier = j; earlier-- != 0;) {
           if (psis[earlier]) {
-            range.lower = std::max(range.lower, *psis[earlier]);
+            first = std::max(first, below(*psis[earlier]) + least);
             break;
           }
         }
         for (auto later = j + 1; later < ranges.size(); ++later) {
           if (psis[later]) {
-            range.upper = std::min(range.upper, *psis[later]);
+            const auto under = below(*psis[later]);
+            last = std::min(last, under - std::min(under, least));
             break;
           }
         }
-        const auto candidates = candidates_within(range);
+        const auto candidates = candidates_within(ranges[j], first, last);
         auto squares = std::vector<double>(
             candidates.size(), std::numeric_limits<double>::infinity());
         for (auto c = std::size_t{0}; c != candidates.size(); ++c) {

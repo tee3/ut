@@ -555,6 +555,7 @@ candidate, the profile, within bounds from the model.
 1. ψ is at most M divided by `record_bytes`, since a structure keeps at least its records.
 2. The breakpoints of the levels are in order of their M.
 3. A memory term's coefficient is at least 0, since misses cost time.
+4. At least 15 % of the points lie below each breakpoint, above it and between it and the next, the trimming of Bai and Perron [28].  Near the edge of the sizes a memory term covers almost every point, and for halving access it is then a sum of the expected terms: at N 29, sort's term took the place of N log N and failed its lower bound, and breakpoints at N 27 to 63 gave 2000 to 4700 bytes per record.
 
 A breakpoint at a bound, or with a negative coefficient, is not
 identified and is reported so, without a value.  An identified

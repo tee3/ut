@@ -138,6 +138,27 @@ int main(int argc, const char** argv) {
     expect(not found.breakpoints.at(0).psi.has_value());
   };
 
+  "trimming"_test = [&] {
+    // A step at the fifth size and another at the fifth from the last
+    // leave fewer points than trimming beside them, so neither is
+    // identified.
+    const auto low = sizes.at(4);
+    const auto high = sizes.at(sizes.size() - 5);
+    const auto times = times_of(
+        sizes,
+        [low, high](double n) {
+          return 2.0 * n + (n > low ? 3.0 * n : 0.0) +
+                 (n > high ? 3.0 * n : 0.0);
+        },
+        deviation, engine);
+    const auto found =
+        complexity::fit_cost({.expected = {complexity::linear},
+                              .access = complexity::access_pattern::cyclic},
+                             sizes, times, everywhere);
+    expect(found.breakpoints.size() == 1_u);
+    expect(not found.breakpoints.at(0).psi.has_value());
+  };
+
   "table expansion"_test = [&] {
     // push_back of 3 per record that copies every record at each
     // expansion, by 2 and by 1.5.
