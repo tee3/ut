@@ -555,7 +555,7 @@ candidate, the profile, within bounds from the model.
 1. ψ is at most M divided by `record_bytes`, since a structure keeps at least its records.
 2. The breakpoints of the levels are in order of their M.
 3. A memory term's coefficient is at least 0, since misses cost time.
-4. At least 15 % of the points lie below each breakpoint, above it and between it and the next, the trimming of Bai and Perron [28].  Near the edge of the sizes a memory term covers almost every point, and for halving access it is then a sum of the expected terms: at N 29, sort's term took the place of N log N and failed its lower bound, and breakpoints at N 27 to 63 gave 2000 to 4700 bytes per record.
+4. At least a share of the points, the model's trimming, lie below each breakpoint, above it and between it and the next, the trimming of Bai and Perron [28], who tabulate shares of 0.05 to 0.25.  The scaling tests keep 0.15.  Near the edge of the sizes a memory term covers almost every point, and for halving access it is then a sum of the expected terms: at N 29, sort's term took the place of N log N and failed its lower bound, and breakpoints at N 27 to 63 gave 2000 to 4700 bytes per record.
 
 A breakpoint at a bound, or with a negative coefficient, is not
 identified and is reported so, without a value.  An identified
@@ -603,6 +603,7 @@ struct cost_model {
   std::optional<table_expansion> expansion{};
   std::optional<fourier_fluctuation> fluctuation{};
   std::optional<access_pattern> access{};
+  double trimming = 0.15;  // the least share of the points beside a breakpoint
 };
 struct breakpoint_bounds { double lower{}, upper{}; };  // in records
 struct breakpoint {
@@ -623,6 +624,28 @@ auto fit_cost(const cost_model&, std::span<const double> sizes,
                  complexity::cost_model{.expected = {complexity::logarithmic},
                                         .access = complexity::access_pattern::halving}) = ...;
 ```
+
+#### Measuring the levels
+
+The test system passes the levels in, and `tools/ub_memory_levels`
+measures them, as Saavedra and Smith measured caches and TLBs [17].
+Pairs of dependent loads a stride apart find the line and the page:
+the time of a pair steps up when the stride leaves the line, over more
+memory than the caches hold, and when it leaves the page, over pages
+more than a TLB holds.  The line must lie within the bounds of the
+standard library, `std::hardware_constructive_interference_size` to
+`std::hardware_destructive_interference_size`, which are constants of
+the target and its ABI and not of the computer: on an Apple M1 Max,
+whose line is 128 bytes, Apple clang gives 64 to 256 and LLVM 23 gives
+64 to 128.  A random cycle over working sets then finds the levels:
+over every line for the caches, and over one line of each page for
+the TLBs.  `cost_model`'s fit finds the steps, with trimming of 0.05,
+since the levels of a computer lie about a factor of 2 apart, and the
+tool writes them as `--benchmark-cache-size-bytes` and
+`--benchmark-cache-line-bytes`.  A level of a TLB is a level like any
+other, its block a page, and two levels of the same bytes are one.
+`tools/ub_record_bytes` measures the bytes the containers of the tests
+keep for each record, as they ask `operator new` for them.
 
 #### Estimating B
 

@@ -68,11 +68,6 @@ if(NOT BOOST_UT_ENABLE_RUN_AFTER_BUILD)
   cfg_parse_seed_test(seed_not_time "clock" "cannot parse option of --rng-seed")
 endif()
 
-# The ground truth of the scaling tests' memory levels and bytes for
-# each record, which measure rather than test.
-foreach(program ub_memory_levels ub_record_bytes)
-  add_executable(${program} ${program}.cpp)
-endforeach()
 if(WIN32)
   ut(win_compat_test)
 endif()
