@@ -9,10 +9,13 @@
 
 #include "boost/ut.hpp"
 
-// Parses the command line and prints the count of --abortx, so a test
-// can check what cfg accepts and what it rejects.
+// Parses the command line and prints the count of --abortx and the seed
+// of --rng-seed, so a test can check what cfg accepts and what it
+// rejects.
 int main(int argc, const char* argv[]) {
   boost::ut::detail::cfg::parse(argc, argv);
   std::cout << "abort after " << boost::ut::detail::cfg::abort_after_n_failures
             << " failures" << std::endl;
+  std::cout << "random number seed " << boost::ut::detail::cfg::rnd_seed
+            << std::endl;
 }

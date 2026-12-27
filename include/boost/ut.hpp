@@ -858,6 +858,11 @@ struct cfg {
       if (std::holds_alternative<std::reference_wrapper<std::size_t>>(var)) {
         // parse size argument
         const auto argument = std::string_view{argv[i]};
+        auto& value = std::get<std::reference_wrapper<std::size_t>>(var).get();
+        if (&value == &rnd_seed and argument == "time") {
+          value = 0;  // 0: use time
+          continue;
+        }
         auto val = std::size_t{};
         const auto [end, error] = std::from_chars(
             argument.data(), argument.data() + argument.size(), val);
@@ -866,7 +871,7 @@ struct cfg {
                     << argv[i] << std::endl;
           std::exit(-1);
         }
-        std::get<std::reference_wrapper<std::size_t>>(var).get() = val;
+        value = val;
       }
       if (std::holds_alternative<std::reference_wrapper<std::string>>(var)) {
         // parse string argument
