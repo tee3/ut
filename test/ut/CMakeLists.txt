@@ -28,6 +28,24 @@ else()
 endif()
 
 ut(ut)
+
+# These tests end the program with an error on purpose, so they cannot
+# run after the build.
+if(NOT BOOST_UT_ENABLE_RUN_AFTER_BUILD)
+  add_executable(cfg_parse cfg_parse.cpp)
+  target_link_libraries(cfg_parse PRIVATE Boost::ut)
+  function(cfg_parse_test name count expected)
+    add_test(NAME cfg_parse_${name} COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} cfg_parse --abortx ${count})
+    set_tests_properties(cfg_parse_${name} PROPERTIES PASS_REGULAR_EXPRESSION "${expected}")
+  endfunction()
+  cfg_parse_test(count "5" "abort after 5 failures")
+  cfg_parse_test(count_not_a_number "abc" "cannot parse option of --abortx")
+  cfg_parse_test(count_too_large "99999999999999999999" "cannot parse option of --abortx")
+  cfg_parse_test(count_negative "-1" "cannot parse option of --abortx")
+  cfg_parse_test(count_with_plus "+5" "cannot parse option of --abortx")
+  cfg_parse_test(count_with_space " 5" "cannot parse option of --abortx")
+endif()
+
 if(WIN32)
   ut(win_compat_test)
 endif()

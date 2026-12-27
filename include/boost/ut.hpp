@@ -72,6 +72,7 @@
 #if !defined(BOOST_UT_CXX_MODULES)
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -84,6 +85,7 @@
 #include <stack>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -855,10 +857,11 @@ struct cfg {
       i += 1;  // skip to next argv for parsing
       if (std::holds_alternative<std::reference_wrapper<std::size_t>>(var)) {
         // parse size argument
-        std::size_t last;
-        std::string argument(argv[i]);
-        auto val = static_cast<std::size_t>(std::stoull(argument, &last));
-        if (last != argument.length()) {
+        const auto argument = std::string_view{argv[i]};
+        auto val = std::size_t{};
+        const auto [end, error] = std::from_chars(
+            argument.data(), argument.data() + argument.size(), val);
+        if (error != std::errc{} or end != argument.data() + argument.size()) {
           std::cerr << "cannot parse option of " << argv[i - 1] << " "
                     << argv[i] << std::endl;
           std::exit(-1);
