@@ -12,6 +12,7 @@
 // level in pure noise rarely.  The expected values come from the
 // parameters, never from the fit.
 //
+#include <algorithm>
 #include <boost/ut.hpp>
 #include <boost/ut/ub.hpp>
 #include <cmath>
@@ -138,10 +139,33 @@ int main(int argc, const char** argv) {
     expect(not found.breakpoints.at(0).psi.has_value());
   };
 
+  "free levels below a larger one"_test = [&] {
+    // Loads of 1 that cost 4 more past 4096 records and 100 more past
+    // 2^20, as caches before memory: free levels find both, the larger
+    // step not keeping the smaller from being found below it.
+    constexpr auto small = 4096.0;
+    constexpr auto large = 1048576.0;
+    const auto times = times_of(
+        sizes,
+        [](double n) {
+          return 1.0 + (n > small ? 4.0 : 0.0) + (n > large ? 100.0 : 0.0);
+        },
+        deviation, engine);
+    const auto found =
+        complexity::fit_cost({.expected = {complexity::constant},
+                              .access = complexity::access_pattern::cyclic},
+                             sizes, times, {});
+    expect(found.breakpoints.size() == 2_u);
+    expect(found.breakpoints.size() == 2 and
+           brackets(found.breakpoints[0], small) and
+           brackets(found.breakpoints[1], large));
+  };
+
   "trimming"_test = [&] {
-    // A step at the fifth size and another at the fifth from the last
-    // leave fewer points than trimming beside them, so neither is
-    // identified.
+    // A step at the fifth size and another at the fifth from the last,
+    // where a breakpoint would leave fewer points than trimming beside
+    // it: a breakpoint found keeps trimming of the points below it and
+    // above it.
     const auto low = sizes.at(4);
     const auto high = sizes.at(sizes.size() - 5);
     const auto times = times_of(
@@ -155,8 +179,15 @@ int main(int argc, const char** argv) {
         complexity::fit_cost({.expected = {complexity::linear},
                               .access = complexity::access_pattern::cyclic},
                              sizes, times, everywhere);
+    const auto least =
+        std::ceil(complexity::trimming * static_cast<double>(sizes.size()));
     expect(found.breakpoints.size() == 1_u);
-    expect(not found.breakpoints.at(0).psi.has_value());
+    if (const auto& psi = found.breakpoints.at(0).psi) {
+      const auto below = static_cast<double>(
+          std::ranges::count_if(sizes, [&](double n) { return n < *psi; }));
+      expect(below >= least);
+      expect(static_cast<double>(sizes.size()) - below >= least);
+    }
   };
 
   "table expansion"_test = [&] {

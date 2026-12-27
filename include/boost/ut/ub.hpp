@@ -1639,8 +1639,9 @@ inline constexpr auto trimming = 0.15;
     std::vector<std::vector<double>> memory{};
     fit linear{};
   };
-  const auto fit_levels = [&](std::span<const breakpoint_bounds> ranges) {
-    auto psis = std::vector<std::optional<double>>(ranges.size());
+  const auto fit_levels = [&](std::span<const breakpoint_bounds> ranges,
+                              std::vector<std::optional<double>> psis) {
+    assert(psis.size() == ranges.size());
     const auto fit_at = [&](const std::vector<std::optional<double>>& at) {
       auto memory = std::vector<std::vector<double>>{};
       for (const auto& psi : at) {
@@ -1742,19 +1743,61 @@ inline constexpr auto trimming = 0.15;
 
   auto chosen = levels_fit{.linear = least_squares(columns_with({}), values)};
   if (_model.access and not bounds.empty()) {
-    chosen = fit_levels(bounds);
+    chosen =
+        fit_levels(bounds, std::vector<std::optional<double>>(bounds.size()));
   } else if (_model.access) {
-    // One more level at a time, while every level is identified.
+    // One more level at a time, while every level is identified: the
+    // levels found stay, the next is searched over every candidate with
+    // least points between it and each of them, and then all are fitted
+    // again in order (Bai and Perron).
+    auto found = std::vector<double>{};
     for (auto levels = std::size_t{1}; levels <= most_estimated_levels;
          ++levels) {
+      auto best_squares = std::numeric_limits<double>::infinity();
+      auto best = std::optional<double>{};
+      for (const auto candidate :
+           candidates_within({.lower = sizes.front(), .upper = sizes.back()},
+                             least, n - std::min(n, least))) {
+        const auto under = below(candidate);
+        if (std::ranges::any_of(found, [&](double psi) {
+              const auto other = below(psi);
+              return (under > other ? under - other : other - under) < least;
+            })) {
+          continue;
+        }
+        auto memory = std::vector<std::vector<double>>{};
+        for (const auto psi : found) {
+          memory.push_back(memory_column(psi));
+        }
+        memory.push_back(memory_column(candidate));
+        const auto _fit = least_squares(columns_with(memory), values);
+        if (std::ranges::all_of(
+                std::span{_fit.coefficients}.last(memory.size()),
+                [](double coefficient) { return coefficient >= 0.0; }) and
+            _fit.squares < best_squares) {
+          best_squares = _fit.squares;
+          best = candidate;
+        }
+      }
+      if (not best) {
+        break;
+      }
+      auto initial = found;
+      initial.push_back(*best);
+      std::ranges::sort(initial);
       const auto ranges = std::vector<breakpoint_bounds>(
           levels, {.lower = sizes.front(), .upper = sizes.back()});
-      auto candidate = fit_levels(ranges);
+      auto candidate = fit_levels(ranges, std::vector<std::optional<double>>(
+                                              initial.begin(), initial.end()));
       if (std::ranges::count_if(candidate.breakpoints,
                                 [](const breakpoint& point) {
                                   return point.psi.has_value();
                                 }) != static_cast<std::ptrdiff_t>(levels)) {
         break;
+      }
+      found.clear();
+      for (const auto& point : candidate.breakpoints) {
+        found.push_back(*point.psi);
       }
       chosen = std::move(candidate);
     }
