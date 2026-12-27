@@ -13,6 +13,7 @@
 // parameters, never from the fit.
 //
 #include <algorithm>
+#include <array>
 #include <boost/ut.hpp>
 #include <boost/ut/ub.hpp>
 #include <cmath>
@@ -159,6 +160,38 @@ int main(int argc, const char** argv) {
     expect(found.breakpoints.size() == 2 and
            brackets(found.breakpoints[0], small) and
            brackets(found.breakpoints[1], large));
+  };
+
+  "free uniform levels"_test = [&] {
+    // Random loads of 1 over four levels of 2^12, 2^15, 2^18 and 2^22
+    // records that miss with probability 1 - M / N past each, at costs
+    // of 4, 20, 40 and 100, as caches and TLBs under any replacement:
+    // free levels, up to 6 with trimming of 0.05, find all four.
+    constexpr auto capacities =
+        std::array{4096.0, 32768.0, 262144.0, 4194304.0};
+    constexpr auto costs = std::array{4.0, 20.0, 40.0, 100.0};
+    const auto times = times_of(
+        sizes,
+        [&](double n) {
+          auto time = 1.0;
+          for (auto k = std::size_t{0}; k != capacities.size(); ++k) {
+            time +=
+                n > capacities[k] ? costs[k] * (1.0 - capacities[k] / n) : 0.0;
+          }
+          return time;
+        },
+        deviation, engine);
+    const auto found =
+        complexity::fit_cost({.expected = {complexity::constant},
+                              .access = complexity::access_pattern::uniform,
+                              .trimming = 0.05,
+                              .most_estimated_levels = 6},
+                             sizes, times, {});
+    expect(found.breakpoints.size() == 4_u);
+    for (auto k = std::size_t{0};
+         k != std::min(found.breakpoints.size(), capacities.size()); ++k) {
+      expect(brackets(found.breakpoints[k], capacities[k]));
+    }
   };
 
   "trimming"_test = [&] {

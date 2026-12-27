@@ -1424,13 +1424,16 @@ struct fourier_fluctuation {
 /// breakpoint, below it, above it and between it and the next, as in
 /// Bai and Perron, who tabulate 0.05 to 0.25.  Near the edge of the
 /// sizes, a memory term covers almost every point and takes the place of
-/// the expected terms.
+/// the expected terms.  The most estimated levels are the most a fit
+/// chooses when the levels are not given: free hinges in a convex sum
+/// could take up a challenger.
 struct cost_model {
   std::vector<term> expected{};
   std::optional<table_expansion> expansion{};
   std::optional<fourier_fluctuation> fluctuation{};
   std::optional<access_pattern> access{};
   double trimming = 0.15;
+  std::size_t most_estimated_levels = 3;
 };
 
 /// The records a table that grows from capacity 1 by factor, to at least
@@ -1519,10 +1522,6 @@ struct cost_fit {
   std::vector<double> fitted{};
 };
 
-/// The most levels a fit chooses when the levels are not given: free
-/// hinges in a convex sum could take up a challenger.
-inline constexpr auto most_estimated_levels = std::size_t{3};
-
 /// Fits a cost model to values at one-size points, sizes in increasing
 /// order.  The table expansion's factor is the one with the smaller
 /// squares.  Each level's breakpoint is searched over the geometric
@@ -1538,7 +1537,7 @@ inline constexpr auto most_estimated_levels = std::size_t{3};
 /// squares stay within those of the best times 1 + F / (n - p), F at
 /// significance_level, as for nonlinear least squares (Bates and
 /// Watts).  With no bounds, the fit adds levels between the smallest and
-/// largest size one at a time, up to most_estimated_levels, while every
+/// largest size one at a time, up to the model's most_estimated_levels, while every
 /// level is identified, as in the sequential tests of Bai and Perron.
 [[nodiscard]] inline auto fit_cost(const cost_model& _model,
                                    std::span<const double> sizes,
@@ -1750,7 +1749,7 @@ inline constexpr auto most_estimated_levels = std::size_t{3};
     // least points between it and each of them, and then all are fitted
     // again in order (Bai and Perron).
     auto found = std::vector<double>{};
-    for (auto levels = std::size_t{1}; levels <= most_estimated_levels;
+    for (auto levels = std::size_t{1}; levels <= _model.most_estimated_levels;
          ++levels) {
       auto best_squares = std::numeric_limits<double>::infinity();
       auto best = std::optional<double>{};
