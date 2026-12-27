@@ -335,6 +335,15 @@ int main(int argc, const char** argv) {
     expect(words.M == 16384.0_d and words.B == 16.0_d);
     const auto blocks = ut::in_records(level, 256);
     expect(blocks.M == 512.0_d and blocks.B == 1.0_d);
+    // The level holds 1024 lines.  Records of 8 bytes lie in at most 2
+    // lines, so the level holds at least 512 of them, and at most 16384.
+    // Records of 200 bytes lie in at most 3: at least 1024 / 3 =
+    // 341.33, and at most 131072 / 200 = 655.36.
+    const auto word_bounds = ut::breakpoint_bounds_of(level, 8);
+    expect(word_bounds.lower == 512.0_d and word_bounds.upper == 16384.0_d);
+    const auto large_bounds = ut::breakpoint_bounds_of(level, 200);
+    expect(std::abs(large_bounds.lower - 1024.0 / 3.0) < 1e-9 and
+           large_bounds.upper == 655.36_d);
   };
 
   "change points"_test = [] {

@@ -552,7 +552,7 @@ which the level fills, not M, since a structure keeps more than its
 records.  The fit searches ψ by the squares of the fit at each
 candidate, the profile, within bounds from the model.
 
-1. ψ is at most M divided by `record_bytes`, since a structure keeps at least its records.
+1. ψ is at most M divided by `record_bytes`, since a structure keeps at least its records, and at least M over B times `record_bytes` over B, rounded up, plus 1, since the level holds M over B blocks and a record lies in at most that many of them, however the structure lays them out.  A breakpoint at N 63 for records of 8 bytes, 2066 bytes per record in a 128 KiB cache of 128-byte lines, lies below its 512.
 2. The breakpoints of the levels are in order of their M.
 3. A memory term's coefficient is at least 0, since misses cost time.
 4. At least a share of the points, the model's trimming, lie below each breakpoint, above it and between it and the next, the trimming of Bai and Perron [28], who tabulate shares of 0.05 to 0.25.  The scaling tests keep 0.15.  Near the edge of the sizes a memory term covers almost every point, and for halving access it is then a sum of the expected terms: at N 29, sort's term took the place of N log N and failed its lower bound, and breakpoints at N 27 to 63 gave 2000 to 4700 bytes per record.

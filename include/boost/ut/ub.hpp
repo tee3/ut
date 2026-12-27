@@ -2154,6 +2154,24 @@ struct memory_level_records {
           .B = std::max(1.0, static_cast<double>(_level.block_bytes) / record)};
 }
 
+/// The bounds, in records, of the breakpoint of a level for records of
+/// record_bytes.  A structure keeps at least its records, so it fills
+/// the level by M over record_bytes records.  The level holds M over B
+/// blocks, and a record lies in at most record_bytes over B, rounded up,
+/// plus 1 of them, so the level holds at least that many fewer records,
+/// however the structure lays them out.  The lower bound takes a record
+/// with what the structure keeps beside it to lie in no more blocks than
+/// the record alone.
+[[nodiscard]] inline auto breakpoint_bounds_of(const memory_level& _level,
+                                               std::size_t _record_bytes)
+    -> complexity::breakpoint_bounds {
+  const auto memory = static_cast<double>(_level.memory_bytes);
+  const auto block = static_cast<double>(_level.block_bytes);
+  const auto record = static_cast<double>(_record_bytes);
+  return {.lower = memory / (block * (std::ceil(record / block) + 1.0)),
+          .upper = memory / record};
+}
+
 /// Inputs for scaling tests, made before anything is timed, named after
 /// the models of average-case analysis whose theory a test checks.
 namespace ub::inputs {
@@ -2664,10 +2682,9 @@ struct scaling {
     auto bounds = std::vector<complexity::breakpoint_bounds>{};
     if (cost.access and not limits.record_bytes.empty()) {
       for (const auto& level : levels) {
-        bounds.push_back(
-            {.lower = sizes.front(),
-             .upper = static_cast<double>(level.memory_bytes) /
-                      static_cast<double>(limits.record_bytes.front())});
+        auto range = breakpoint_bounds_of(level, limits.record_bytes.front());
+        range.lower = std::max(range.lower, sizes.front());
+        bounds.push_back(range);
       }
     }
     const auto found_cost =
