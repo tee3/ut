@@ -179,8 +179,8 @@ int main(int argc, const char** argv) {
         complexity::fit_cost({.expected = {complexity::linear},
                               .access = complexity::access_pattern::cyclic},
                              sizes, times, everywhere);
-    const auto least =
-        std::ceil(complexity::trimming * static_cast<double>(sizes.size()));
+    const auto least = std::ceil(complexity::cost_model{}.trimming *
+                                 static_cast<double>(sizes.size()));
     expect(found.breakpoints.size() == 1_u);
     if (const auto& psi = found.breakpoints.at(0).psi) {
       const auto below = static_cast<double>(

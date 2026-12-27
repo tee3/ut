@@ -1420,12 +1420,17 @@ struct fourier_fluctuation {
 /// The model of the cost of a call: the expected terms, the first of
 /// which leads, with the terms they dominate, any periodic fluctuations,
 /// and the access pattern of its memory terms, one for each level of
-/// memory, if any.
+/// memory, if any.  Trimming is the least share of the points beside a
+/// breakpoint, below it, above it and between it and the next, as in
+/// Bai and Perron, who tabulate 0.05 to 0.25.  Near the edge of the
+/// sizes, a memory term covers almost every point and takes the place of
+/// the expected terms.
 struct cost_model {
   std::vector<term> expected{};
   std::optional<table_expansion> expansion{};
   std::optional<fourier_fluctuation> fluctuation{};
   std::optional<access_pattern> access{};
+  double trimming = 0.15;
 };
 
 /// The records a table that grows from capacity 1 by factor, to at least
@@ -1518,12 +1523,6 @@ struct cost_fit {
 /// hinges in a convex sum could take up a challenger.
 inline constexpr auto most_estimated_levels = std::size_t{3};
 
-/// The least share of the points beside a breakpoint: below it, above it
-/// and between it and the next, the trimming of Bai and Perron.  Near
-/// the edge of the sizes, a memory term covers almost every point and
-/// takes the place of the expected terms.
-inline constexpr auto trimming = 0.15;
-
 /// Fits a cost model to values at one-size points, sizes in increasing
 /// order.  The table expansion's factor is the one with the smaller
 /// squares.  Each level's breakpoint is searched over the geometric
@@ -1612,8 +1611,8 @@ inline constexpr auto trimming = 0.15;
   // The points beside a breakpoint, at least 1, and the points below a
   // breakpoint.
   const auto least = std::max(
-      std::size_t{1},
-      static_cast<std::size_t>(std::ceil(trimming * static_cast<double>(n))));
+      std::size_t{1}, static_cast<std::size_t>(
+                          std::ceil(_model.trimming * static_cast<double>(n))));
   const auto below = [&](double psi) {
     return static_cast<std::size_t>(std::ranges::lower_bound(sizes, psi) -
                                     sizes.begin());
