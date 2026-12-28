@@ -6,360 +6,380 @@
 // http://www.boost.org/LICENSE_1_0.txt)
 //
 // The memory levels of a computer, for --benchmark-cache-size-bytes and
-// --benchmark-cache-line-bytes, measured by dependent loads, as Saavedra
-// and Smith measured caches and TLBs.
+// --benchmark-cache-line-bytes, measured as ub-requirements.md states
+// under "Measuring the levels", with the theory of ub_memory_levels.hpp.
 //
-// The line and the page are measured with pairs of loads, x then x plus
-// a stride, at random pairs over a buffer.  Spread over more memory than
-// the caches hold, the second load of a pair hits its line while the
-// stride stays within it, so the line is the stride at which the time
-// of a pair steps up most.  With few enough pairs that their lines stay
-// in a cache but their pages are more than a TLB holds, the second load
-// finds its page while the stride stays within it, so the page is the
-// stride at which the time steps up most past the line.  The line must
-// lie within the bounds the standard library gives, at least
-// std::hardware_constructive_interference_size and at most
+// The line and the page are the blocks of the least squares fit of the
+// times of pairs of loads, x then x plus a stride, x uniform over the
+// words of the memory, at strides from a word to 4 MiB.  The line must
+// lie within std::hardware_constructive_interference_size and
 // std::hardware_destructive_interference_size, and the page must be a
-// multiple of it.
+// multiple of it, by a power of 2.
 //
-// The levels are measured by chasing a random cycle over a working set.
-// The line chase touches every line of the set, so its steps are the
-// levels whose blocks are lines.  The page chase touches one line of
-// each page, a different line of each page so that the lines spread
-// over the sets of a cache, so its steps past the levels of lines are
-// the levels whose blocks are pages.
+// The levels are the least squares fit of the times of uniform loads,
+// each waiting for the one before, over every line of the sizes, the
+// line series, and over one line of each page, the page series.  The
+// sizes run from 1 page to the largest, a number of them for each
+// factor of 2, in random order with repeats, and one pass over the
+// blocks of each comes before its timed loads.  Each repeat is timed in
+// chunks, and its time is the least or the median of theirs.
 //
 // ub_memory_levels [--line-bytes <bytes>] [--page-bytes <bytes>]
-//                  [--largest-bytes <bytes>]
+//                  [--largest-bytes <bytes>] [--sizes-per-octave <n>]
+//                  [--trimming <share>] [--repeats <n>] [--loads <n>]
+//                  [--estimator least|median] [--chunks <n>]
+//                  [--documented <kind>:cache:<bytes>[:shared]
+//                  | <kind>:tlb:<entries>[:shared]]...
+//                  [--core <kind>] [--exclusive]
 //
-// measures the line and the page unless given, and the working sets from
-// 4096 bytes to the largest, 2^30 by default, 4 for each factor of 2.
-// It writes to the standard error the time of a pair at each stride, and
-// a row for each working set: its bytes, the time of a load of the line
-// chase, its pages and the time of a load of the page chase.  It writes
-// to the standard output the levels as the options of the scaling tests.
+// The options are parsed by ut's cfg, and ut's options are accepted
+// too.  --help lists them.
 //
+// It writes to the standard error the time of each measurement and the
+// levels found, each with its kind, the interval of its capacity and,
+// for a cache, its colors, and with documented levels their comparison
+// with the levels found.  It writes to the standard output the levels
+// as the options of the scaling tests.  It exits with 1 when the line
+// or the page is not identified or lies outside its bounds, when the
+// series differ at one page, or when a comparison with the documented
+// levels fails, and with 2 when the values of the options are wrong.
+// An option cfg cannot parse ends the tool as cfg ends it.
+//
+#include "ub_memory_levels.hpp"
+
 #include <algorithm>
+#include <bit>
 #include <boost/ut.hpp>
 #include <boost/ut/ub.hpp>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
+#include <cstdlib>
 #include <iostream>
-#include <iterator>
-#include <limits>
 #include <memory>
 #include <new>
-#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace {
-/// A number of bytes from text, or 0 if the text is not a positive
-/// number.
-auto bytes_of(std::string_view text) -> std::size_t {
-  auto result = std::size_t{0};
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), result);
-  return error == std::errc{} and end == text.data() + text.size() ? result : 0;
-}
+namespace levels = ub_memory_levels;
 
-/// The least time of a load of each pass, of 5, over a chain of loads
-/// through memory, each load reading the position of the next.
-auto time_of_chain(std::span<std::size_t> memory, std::size_t first,
-                   std::size_t loads) -> double {
-  auto at = first;
-  for (auto i = std::size_t{0}; i != loads; ++i) {
-    at = memory[at];
-  }
-  auto least = std::numeric_limits<double>::infinity();
-  for (auto repeat = 0; repeat != 5; ++repeat) {
+/// The time of a pair of loads, x then x plus stride, over pairs pairs
+/// in chunks, x the index_of one of pair_firsts, by the estimator from
+/// the times of the chunks.  Each pair's first address adds the value
+/// the second load before read, so that every load waits for the one
+/// before.
+auto time_of_pairs(std::span<const std::size_t> memory, std::size_t stride,
+                   std::size_t pairs, std::size_t chunks,
+                   levels::estimator _estimator, std::mt19937_64& engine)
+    -> double {
+  const auto stride_words = stride / sizeof(std::size_t);
+  const auto firsts = levels::pair_firsts(memory.size(), stride_words);
+  const auto per_chunk = pairs / chunks;
+  auto value = std::size_t{0};
+  auto chunk_times = std::vector<double>{};
+  for (auto chunk = std::size_t{0}; chunk != chunks; ++chunk) {
     const auto start = std::chrono::steady_clock::now();
-    for (auto i = std::size_t{0}; i != loads; ++i) {
-      at = memory[at];
+    for (auto i = std::size_t{0}; i != per_chunk; ++i) {
+      const auto x = levels::index_of(engine(), firsts) + value;
+      value = memory[x + stride_words + memory[x]];
     }
     const auto elapsed = std::chrono::duration<double, std::nano>{
         std::chrono::steady_clock::now() - start};
-    least = std::min(least, elapsed.count() / static_cast<double>(loads));
+    chunk_times.push_back(elapsed.count() / static_cast<double>(per_chunk));
   }
-  // The last position reached keeps the loads from being left out.
-  if (at == memory.size()) {
+  // The last value read keeps the loads from being left out.
+  if (value == memory.size()) {
     std::cout << '\n';
   }
-  return least;
+  return levels::repeat_time(chunk_times, _estimator);
 }
 
-/// Links the positions, in words, in a random cycle (Sattolo) and
-/// returns the first.
-auto link_in_random_cycle(std::span<std::size_t> memory,
-                          std::vector<std::size_t> positions,
-                          std::mt19937_64& engine) -> std::size_t {
-  for (auto i = positions.size() - 1; i != 0; --i) {
-    std::swap(positions[i],
-              positions[std::uniform_int_distribution<std::size_t>{
-                  0, i - 1}(engine)]);
+/// The time of a load of loads uniform over the blocks a series loads
+/// over pages, in chunks after one pass over the blocks, by the
+/// estimator from the times of the chunks.  Each block adds the value
+/// the load before read, so that every load waits for the one before.
+auto time_of_uniform_loads(std::span<const std::size_t> memory,
+                           levels::series which, std::size_t pages,
+                           const levels::geometry& _geometry, std::size_t loads,
+                           std::size_t chunks, levels::estimator _estimator,
+                           std::mt19937_64& engine) -> double {
+  const auto blocks = levels::blocks_loaded(which, pages, _geometry);
+  const auto addressing = levels::addressing_of(which, _geometry);
+  const auto word_of = [&](std::size_t block) {
+    return levels::address_of(addressing, block) / sizeof(std::size_t);
+  };
+  auto value = std::size_t{0};
+  for (auto block = std::size_t{0}; block != blocks; ++block) {
+    value += memory[word_of(block)];
   }
-  for (auto k = std::size_t{0}; k != positions.size(); ++k) {
-    memory[positions[k]] = positions[(k + 1) % positions.size()];
-  }
-  return positions.front();
-}
-
-/// The least time of a pair of loads, x then x plus stride, at pairs
-/// distinct random x, each a multiple of twice the stride plus a
-/// multiple of offset less than the stride, or no more when offset is 0.
-/// The pairs are linked in a random cycle.
-auto time_of_pair(std::span<std::size_t> memory, std::size_t stride,
-                  std::size_t offset, std::size_t pairs,
-                  std::mt19937_64& engine) -> double {
-  constexpr auto word = sizeof(std::size_t);
-  const auto bases = memory.size() * word / (2 * stride);
-  const auto offsets = offset == 0 ? std::size_t{1} : stride / offset;
-  const auto count = std::min(pairs, bases * offsets);
-  auto taken = std::vector<bool>(bases * offsets);
-  auto firsts = std::vector<std::size_t>{};
-  auto choose = std::uniform_int_distribution<std::size_t>{0, taken.size() - 1};
-  while (firsts.size() != count) {
-    const auto k = choose(engine);
-    if (not taken[k]) {
-      taken[k] = true;
-      firsts.push_back(k / offsets * 2 * stride + k % offsets * offset);
+  const auto per_chunk = loads / chunks;
+  auto chunk_times = std::vector<double>{};
+  for (auto chunk = std::size_t{0}; chunk != chunks; ++chunk) {
+    const auto start = std::chrono::steady_clock::now();
+    for (auto i = std::size_t{0}; i != per_chunk; ++i) {
+      value = memory[word_of(levels::index_of(engine(), blocks) + value)];
     }
+    const auto elapsed = std::chrono::duration<double, std::nano>{
+        std::chrono::steady_clock::now() - start};
+    chunk_times.push_back(elapsed.count() / static_cast<double>(per_chunk));
   }
-  // Each pair's first load leads to its second, and its second to the
-  // first of the next pair.
-  for (auto i = firsts.size() - 1; i != 0; --i) {
-    std::swap(
-        firsts[i],
-        firsts[std::uniform_int_distribution<std::size_t>{0, i - 1}(engine)]);
+  // The last value read keeps the loads from being left out.
+  if (value == memory.size()) {
+    std::cout << '\n';
   }
-  for (auto k = std::size_t{0}; k != count; ++k) {
-    const auto x = firsts[k] / word;
-    memory[x] = (firsts[k] + stride) / word;
-    memory[(firsts[k] + stride) / word] = firsts[(k + 1) % count] / word;
-  }
-  return 2.0 * time_of_chain(memory, firsts.front() / word,
-                             std::max(std::size_t{1} << 22, 4 * count));
+  return levels::repeat_time(chunk_times, _estimator);
 }
 
-/// The stride, of strides that each double the one before, at which the
-/// time of a pair steps up most from the stride before.
-auto largest_step(std::span<const std::size_t> strides,
-                  std::span<const double> times) -> std::size_t {
-  auto best = std::size_t{1};
-  for (auto i = std::size_t{1}; i != strides.size(); ++i) {
-    if (times[i] / times[i - 1] > times[best] / times[best - 1]) {
-      best = i;
-    }
-  }
-  return strides[best];
+auto name_of(levels::series which) -> std::string_view {
+  return which == levels::series::line ? "line" : "page";
 }
 
-/// The least time of a load of a chase through nodes, one in each block
-/// of block_bytes, at the line of the block that is the node's index
-/// times line_step modulo the lines of a block.
-auto time_of_chase(std::span<std::size_t> memory, std::size_t nodes,
-                   std::size_t block_bytes, std::size_t line_bytes,
-                   std::size_t line_step, std::mt19937_64& engine) -> double {
-  const auto lines = block_bytes / line_bytes;
-  auto positions = std::vector<std::size_t>(nodes);
-  for (auto node = std::size_t{0}; node != nodes; ++node) {
-    positions[node] =
-        (node * block_bytes + node * line_step % lines * line_bytes) /
-        sizeof(std::size_t);
-  }
-  const auto first = link_in_random_cycle(memory, std::move(positions), engine);
-  return time_of_chain(memory, first,
-                       std::max(std::size_t{1} << 22, 4 * nodes));
-}
-
-/// The capacities, in nodes, of the levels of a chase: where the time of
-/// a load steps up, the largest number of nodes measured below the step.
-/// A chase that repeats one cycle misses every load past a level, so
-/// each level is a cyclic memory term of a constant cost.  The levels of
-/// a computer lie about a factor of 2 apart, so a level keeps only 5 %
-/// of the points beside it.  Of nodes measured more than once, the first
-/// measurement counts.
-auto levels_of(const std::vector<double>& nodes,
-               const std::vector<double>& times) -> std::vector<double> {
-  auto sizes = std::vector<double>{};
-  auto values = std::vector<double>{};
-  for (auto i = std::size_t{0}; i != nodes.size(); ++i) {
-    if (sizes.empty() or nodes[i] > sizes.back()) {
-      sizes.push_back(nodes[i]);
-      values.push_back(times[i]);
-    }
-  }
-  const auto found = boost::ut::complexity::fit_cost(
-      {.expected = {boost::ut::complexity::constant},
-       .access = boost::ut::complexity::access_pattern::cyclic,
-       .trimming = 0.05},
-      sizes, values, {});
-  auto result = std::vector<double>{};
-  for (const auto& point : found.breakpoints) {
-    if (point.psi) {
-      result.push_back(
-          *std::ranges::prev(std::ranges::lower_bound(sizes, *point.psi)));
-    }
-  }
-  return result;
+auto name_of(levels::level_kind kind) -> std::string_view {
+  return kind == levels::level_kind::cache ? "cache" : "TLB";
 }
 }  // namespace
 
 int main(int argc, const char** argv) {
-  const auto arguments = std::vector<std::string_view>(argv + 1, argv + argc);
+  using cfg = boost::ut::detail::cfg;
   auto line_bytes = std::size_t{0};
   auto page_bytes = std::size_t{0};
   auto largest = std::size_t{1} << 30;
-  for (auto i = std::size_t{0}; i != arguments.size(); i += 2) {
-    const auto value =
-        i + 1 == arguments.size() ? std::size_t{0} : bytes_of(arguments[i + 1]);
-    if (value != 0 and arguments[i] == "--line-bytes") {
-      line_bytes = value;
-    } else if (value != 0 and arguments[i] == "--page-bytes") {
-      page_bytes = value;
-    } else if (value != 0 and arguments[i] == "--largest-bytes") {
-      largest = value;
+  auto sizes_per_octave = std::size_t{4};
+  auto trimming = 0.05;
+  auto repeats = std::size_t{3};
+  auto loads = std::size_t{1} << 22;
+  auto estimator_name = std::string{"least"};
+  auto given_chunk_count = std::size_t{0};
+  auto documented_texts = std::vector<std::string>{};
+  auto core_name = std::string{};
+  auto exclusive = false;
+  cfg::program_options = {
+      // clang-format off
+      {"--line-bytes", "<bytes>", std::ref(line_bytes), "the line, measured if not given"},
+      {"--page-bytes", "<bytes>", std::ref(page_bytes), "the page, measured if not given"},
+      {"--largest-bytes", "<bytes>", std::ref(largest), "the largest size (defaults to 2^30)"},
+      {"--sizes-per-octave", "<n>", std::ref(sizes_per_octave), "the sizes for each factor of 2 (defaults to 4)"},
+      {"--trimming", "<share>", std::ref(trimming), "the least share of the sizes beside each level, above 0 and at most 1/2 (defaults to 0.05)"},
+      {"--repeats", "<n>", std::ref(repeats), "the measurements of each size, at least 2 (defaults to 3)"},
+      {"--loads", "<n>", std::ref(loads), "the timed loads at each size (defaults to 2^22)"},
+      {"--estimator", "<least|median>", std::ref(estimator_name), "the time of a repeat from its chunks (defaults to least)"},
+      {"--chunks", "<n>", std::ref(given_chunk_count), "the chunks of each repeat (defaults to 4 for least, 16 for median)"},
+      {"--documented", "<kind>:cache:<bytes>[:shared]|<kind>:tlb:<entries>[:shared]", std::ref(documented_texts), "a documented level, repeated for each"},
+      {"--core", "<kind>", std::ref(core_name), "the kind of core the system guarantees"},
+      {"--exclusive", "", std::ref(exclusive), "the system guarantees that no other program runs"}  // clang-format on
+  };
+  cfg::parse(argc, argv);
+
+  const auto given_line =
+      line_bytes != 0 ? std::optional{line_bytes} : std::nullopt;
+  const auto given_page =
+      page_bytes != 0 ? std::optional{page_bytes} : std::nullopt;
+  const auto _estimator = estimator_name == "median" ? levels::estimator::median
+                                                     : levels::estimator::least;
+  const auto chunks = given_chunk_count != 0
+                          ? given_chunk_count
+                          : (_estimator == levels::estimator::least ? 4 : 16);
+  auto documented = std::vector<levels::documented_level>{};
+  auto wrong = std::string{};
+  for (const auto& text : documented_texts) {
+    if (const auto level = levels::documented_of(text)) {
+      documented.push_back(*level);
     } else {
-      std::cerr << "usage: ub_memory_levels [--line-bytes <bytes>] "
-                   "[--page-bytes <bytes>] [--largest-bytes <bytes>]\n";
-      return 2;
+      wrong = "the documented level " + text + " is not one";
     }
   }
+  const auto given_core =
+      std::empty(core_name) ? std::nullopt : std::optional{core_name};
+  if (not std::empty(cfg::query_pattern)) {
+    wrong = "the arguments " + cfg::query_pattern + " are not options";
+  } else if (largest == 0 or sizes_per_octave == 0 or loads == 0) {
+    wrong = "the largest bytes, the sizes per octave and the loads are above 0";
+  } else if (not(trimming > 0.0 and trimming <= 0.5)) {
+    wrong = "the trimming lies above 0 and at most 1/2";
+  } else if (repeats < 2) {
+    wrong = "the repeats are at least 2";
+  } else if (estimator_name != "least" and estimator_name != "median") {
+    wrong = "the estimator is least or median";
+  } else if (chunks > loads) {
+    wrong = "the chunks are at most the loads";
+  } else if (given_core and
+             std::ranges::none_of(documented, [&](const auto& level) {
+               return level.core == *given_core;
+             })) {
+    wrong = "no level is documented for the core " + *given_core;
+  }
+  if (not std::empty(wrong)) {
+    std::cerr << "ub_memory_levels: " << wrong << ", see --help\n";
+    return 2;
+  }
 
-  // The memory, aligned to the largest stride measured, twice the
-  // largest page that may be found.
+  // The memory, aligned to the largest stride, the largest page the tool
+  // allows.
   constexpr auto largest_page = std::size_t{1} << 22;
-  constexpr auto alignment = 2 * largest_page;
-  if (largest < 2 * alignment) {
+  if (largest < 4 * largest_page) {
     std::cerr << "ub_memory_levels: the largest bytes must be at least "
-              << 2 * alignment << '\n';
+              << 4 * largest_page << '\n';
     return 2;
   }
   auto storage =
-      std::vector<std::size_t>((largest + alignment) / sizeof(std::size_t));
+      std::vector<std::size_t>((largest + largest_page) / sizeof(std::size_t));
   auto* start = static_cast<void*>(storage.data());
   auto space = storage.size() * sizeof(std::size_t);
-  std::align(alignment, largest, start, space);
-  const auto memory = std::span{static_cast<std::size_t*>(start),
-                                largest / sizeof(std::size_t)};
-  auto engine = std::mt19937_64{20261225};
+  std::align(largest_page, largest, start, space);
+  const auto memory = std::span<const std::size_t>{
+      static_cast<std::size_t*>(start), largest / sizeof(std::size_t)};
+  auto engine = std::mt19937_64{20261227};
   std::cerr.setf(std::ios::fixed);
   std::cerr.precision(2);
 
-  const auto measured_line = line_bytes == 0;
-  if (measured_line) {
-    std::cerr << "stride\tpair ns, over memory\n";
-    auto strides = std::vector<std::size_t>{};
-    auto times = std::vector<double>{};
-    for (auto stride = sizeof(std::size_t); stride <= 2048; stride *= 2) {
+  // The pairs at strides from a word to the largest page, in random
+  // order with repeats.
+  auto strides = std::vector<std::size_t>{};
+  for (auto stride = sizeof(std::size_t); stride <= largest_page; stride *= 2) {
+    for (auto repeat = std::size_t{0}; repeat != repeats; ++repeat) {
       strides.push_back(stride);
-      times.push_back(
-          time_of_pair(memory, stride, 0, std::size_t{1} << 20, engine));
-      std::cerr << stride << '\t' << times.back() << std::endl;
     }
-    line_bytes = largest_step(strides, times);
   }
+  std::ranges::shuffle(strides, engine);
+  auto pair_times = std::vector<double>{};
+  std::cerr << "stride\tpair ns\n";
+  for (const auto stride : strides) {
+    pair_times.push_back(
+        time_of_pairs(memory, stride, loads, chunks, _estimator, engine));
+    std::cerr << stride << '\t' << pair_times.back() << std::endl;
+  }
+  const auto blocks =
+      levels::fit_blocks(strides, pair_times, given_line, given_page);
+  std::cerr << "line " << blocks.line.bytes << " (" << blocks.line.lower
+            << " to " << blocks.line.upper << ") bytes, page "
+            << blocks.page.bytes << " (" << blocks.page.lower << " to "
+            << blocks.page.upper << ") bytes\n";
+  if (not blocks.line.identified or not blocks.page.identified) {
+    std::cerr << "ub_memory_levels: the "
+              << (blocks.line.identified ? "page" : "line")
+              << " is not identified\n";
+    return 1;
+  }
+  const auto _geometry = levels::geometry{.line_bytes = blocks.line.bytes,
+                                          .page_bytes = blocks.page.bytes};
 #if defined(__cpp_lib_hardware_interference_size)
-  if (line_bytes < std::hardware_constructive_interference_size or
-      line_bytes > std::hardware_destructive_interference_size) {
-    std::cerr << "ub_memory_levels: the line, " << line_bytes
-              << (measured_line ? " bytes measured" : " bytes given")
+  if (_geometry.line_bytes < std::hardware_constructive_interference_size or
+      _geometry.line_bytes > std::hardware_destructive_interference_size) {
+    std::cerr << "ub_memory_levels: the line, " << _geometry.line_bytes
+              << (given_line ? " bytes given" : " bytes measured")
               << ", lies outside the bounds of the standard library, "
               << std::hardware_constructive_interference_size << " to "
               << std::hardware_destructive_interference_size << " bytes\n";
-    return measured_line ? 1 : 2;
+    return given_line ? 2 : 1;
   }
 #endif
-  const auto measured_page = page_bytes == 0;
-  if (measured_page) {
-    std::cerr << "stride\tpair ns, within a cache\n";
-    auto strides = std::vector<std::size_t>{};
-    auto times = std::vector<double>{};
-    for (auto stride = 2 * line_bytes; stride <= largest_page; stride *= 2) {
-      strides.push_back(stride);
-      times.push_back(time_of_pair(memory, stride, line_bytes,
-                                   std::size_t{1} << 14, engine));
-      std::cerr << stride << '\t' << times.back() << std::endl;
-    }
-    page_bytes = largest_step(strides, times);
+  if (_geometry.page_bytes % _geometry.line_bytes != 0) {
+    std::cerr << "ub_memory_levels: the page, " << _geometry.page_bytes
+              << " bytes, is not a multiple of the line, "
+              << _geometry.line_bytes << " bytes\n";
+    return given_page or given_line ? 2 : 1;
   }
-  if (page_bytes % line_bytes != 0) {
-    std::cerr << "ub_memory_levels: the page, " << page_bytes
-              << (measured_page ? " bytes measured" : " bytes given")
-              << ", is not a multiple of the line, " << line_bytes
-              << " bytes\n";
-    return measured_page ? 1 : 2;
-  }
-  std::cerr << "line " << line_bytes << " bytes, page " << page_bytes
-            << " bytes\n";
-
-  auto lines = std::vector<double>{};
-  auto line_times = std::vector<double>{};
-  auto pages = std::vector<double>{};
-  auto page_times = std::vector<double>{};
-  std::cerr << "bytes\tline ns\tpages\tpage ns\n";
-  for (auto k = 12 * 4;; ++k) {
-    const auto bytes = static_cast<std::size_t>(std::round(std::exp2(k / 4.0)));
-    if (bytes > largest) {
-      break;
-    }
-    const auto line_nodes = std::max(bytes / line_bytes, std::size_t{2});
-    const auto page_nodes = std::max(bytes / page_bytes, std::size_t{2});
-    lines.push_back(static_cast<double>(line_nodes));
-    line_times.push_back(
-        time_of_chase(memory, line_nodes, line_bytes, line_bytes, 0, engine));
-    pages.push_back(static_cast<double>(page_nodes));
-    page_times.push_back(
-        time_of_chase(memory, page_nodes, page_bytes, line_bytes, 1, engine));
-    std::cerr << bytes << '\t' << line_times.back() << '\t' << page_nodes
-              << '\t' << page_times.back() << std::endl;
+  if (not std::has_single_bit(_geometry.lines_per_page())) {
+    std::cerr << "ub_memory_levels: the lines of a page, "
+              << _geometry.lines_per_page() << ", are not a power of 2\n";
+    return given_page or given_line ? 2 : 1;
   }
 
-  // Each level's bytes and the bytes of its blocks.  A step of the page
-  // chase at the lines of a level of the line chase is that level, and
-  // every other is a level of pages.
-  struct level {
-    double memory_bytes{};
-    std::size_t block_bytes{};
-  };
-  auto levels = std::vector<level>{};
-  const auto cache_levels = levels_of(lines, line_times);
-  for (const auto capacity : cache_levels) {
-    levels.push_back(
-        {.memory_bytes = capacity * static_cast<double>(line_bytes),
-         .block_bytes = line_bytes});
-  }
-  constexpr auto step = 1.189207115002721;  // 2^(1/4), the ratio of sizes
-  for (const auto capacity : levels_of(pages, page_times)) {
-    const auto as_lines = capacity * static_cast<double>(line_bytes);
-    if (std::ranges::none_of(cache_levels, [&](double cache) {
-          const auto bytes = cache * static_cast<double>(line_bytes);
-          return as_lines <= bytes * step * step and
-                 as_lines >= bytes / (step * step);
-        })) {
-      levels.push_back(
-          {.memory_bytes = capacity * static_cast<double>(page_bytes),
-           .block_bytes = page_bytes});
+  // The sizes, in pages, from 1 page to the largest, sizes_per_octave
+  // for each factor of 2, for both series, in random order with repeats.
+  const auto ladder =
+      levels::ladder_of(largest / _geometry.page_bytes, sizes_per_octave);
+  auto plan = std::vector<levels::observation>{};
+  for (const auto which : {levels::series::line, levels::series::page}) {
+    for (const auto pages : ladder) {
+      for (auto repeat = std::size_t{0}; repeat != repeats; ++repeat) {
+        plan.push_back({.which = which, .pages = pages});
+      }
     }
   }
-  std::ranges::sort(levels, {}, &level::memory_bytes);
+  std::ranges::shuffle(plan, engine);
+  std::cerr << "series\tpages\tload ns\n";
+  for (auto& point : plan) {
+    point.nanoseconds =
+        time_of_uniform_loads(memory, point.which, point.pages, _geometry,
+                              loads, chunks, _estimator, engine);
+    std::cerr << name_of(point.which) << '\t' << point.pages << '\t'
+              << point.nanoseconds << std::endl;
+  }
 
-  // The options of the scaling tests, the levels from the fastest.
+  // At one page both series hit every level, and the sum of costs
+  // gives both one t0.
+  if (const auto probability = levels::one_page_probability(plan);
+      probability < levels::complexity::significance_level) {
+    std::cerr << "ub_memory_levels: the series differ at one page, with "
+                 "probability "
+              << probability << " under one t0\n";
+    return 1;
+  }
+  const auto found = levels::fit_levels(plan, _geometry, trimming);
+  std::cerr << "kind\tcapacity\tlower\tupper\tcolors\tbytes\n";
+  for (const auto& estimate : found.levels) {
+    std::cerr << name_of(estimate.value.kind) << '\t' << estimate.value.capacity
+              << '\t' << estimate.lower << '\t' << estimate.upper << '\t'
+              << estimate.value.colors << '\t'
+              << levels::bytes_of(estimate.value, _geometry) << '\n';
+  }
+
+  // The options of the scaling tests, the levels in order of their
+  // bytes.
   std::cout << "--benchmark-cache-size-bytes ";
-  for (auto k = std::size_t{0}; k != levels.size(); ++k) {
+  for (auto k = std::size_t{0}; k != found.levels.size(); ++k) {
     std::cout << (k == 0 ? "" : ",")
-              << static_cast<std::uint64_t>(levels[k].memory_bytes);
+              << std::llround(
+                     levels::bytes_of(found.levels[k].value, _geometry));
   }
   std::cout << " --benchmark-cache-line-bytes ";
-  for (auto k = std::size_t{0}; k != levels.size(); ++k) {
-    std::cout << (k == 0 ? "" : ",") << levels[k].block_bytes;
+  for (auto k = std::size_t{0}; k != found.levels.size(); ++k) {
+    std::cout << (k == 0 ? "" : ",")
+              << (found.levels[k].value.kind == levels::level_kind::cache
+                      ? _geometry.line_bytes
+                      : _geometry.page_bytes);
   }
   std::cout << '\n';
+
+  // The comparison with the documented levels.
+  if (std::empty(documented)) {
+    return 0;
+  }
+  const auto compared = levels::compare(found.levels, documented, _geometry,
+                                        given_core, exclusive);
+  if (not compared.core) {
+    std::cerr << "ub_memory_levels: no single kind of core has its smallest "
+                 "documented cache in the interval of the smallest cache "
+                 "found\n";
+    return 1;
+  }
+  std::cerr << "core " << *compared.core << (given_core ? ", given" : "")
+            << (exclusive ? ", exclusive" : "") << '\n'
+            << "documented\tsize\tshared\tfound\tlower\tupper\tresult\n";
+  for (const auto& item : compared.levels) {
+    std::cerr << name_of(item.documented.kind) << '\t'
+              << levels::capacity_of(item.documented, _geometry) << '\t'
+              << (item.documented.shared ? "shared" : "private") << '\t';
+    if (item.found) {
+      std::cerr << item.found->value.capacity << '\t' << item.found->lower
+                << '\t' << item.found->upper;
+    } else {
+      std::cerr << "none\t\t";
+    }
+    std::cerr << '\t' << (item.passed ? "pass" : "fail") << '\n';
+  }
+  for (const auto& estimate : compared.beyond) {
+    std::cerr << name_of(estimate.value.kind) << '\t' << "not documented\t\t"
+              << estimate.value.capacity << '\t' << estimate.lower << '\t'
+              << estimate.upper << "\tnot checked\n";
+  }
+  return compared.passed ? 0 : 1;
 }
