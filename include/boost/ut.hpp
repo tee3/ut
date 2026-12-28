@@ -76,6 +76,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -707,9 +708,12 @@ struct fatal {
   }
 };
 struct cfg {
-  using value_ref = std::variant<std::monostate, std::reference_wrapper<bool>,
-                                 std::reference_wrapper<std::size_t>,
-                                 std::reference_wrapper<std::string>>;
+  using value_ref =
+      std::variant<std::monostate, std::reference_wrapper<bool>,
+                   std::reference_wrapper<std::size_t>,
+                   std::reference_wrapper<std::string>,
+                   std::reference_wrapper<double>,
+                   std::reference_wrapper<std::vector<std::string>>>;
   using option = std::tuple<std::string, std::string, value_ref, std::string>;
   static inline reflection::source_location location{};
   static inline bool wip{};
@@ -784,10 +788,18 @@ struct cfg {
       // clang-format on
   };
 
+  // The options of a program that parses its command line with cfg,
+  // after those of ut: a double takes a number, and a vector of strings
+  // takes each of the option's arguments in turn.
+  static inline std::vector<option> program_options{};
+
   static std::optional<cfg::option> find_arg(std::string_view arg) {
-    for (const auto& option : cfg::options) {
-      if (std::get<0>(option).find(arg) != std::string::npos) {
-        return option;
+    for (const auto& table :
+         {std::cref(cfg::options), std::cref(cfg::program_options)}) {
+      for (const auto& option : table.get()) {
+        if (std::get<0>(option).find(arg) != std::string::npos) {
+          return option;
+        }
       }
     }
     return std::nullopt;
@@ -797,14 +809,17 @@ struct cfg {
     std::size_t opt_width = 30;
     std::cout << cfg::executable_name
               << " [<test name|pattern|tags> ... ] options\n\nwith options:\n";
-    for (const auto& [cmd, arg, val, description] : cfg::options) {
-      std::string s = cmd;
-      s.append(" ");
-      s.append(arg);
-      // pad fixed column width
-      const auto pad_by = (s.size() <= opt_width) ? opt_width - s.size() : 0;
-      s.insert(s.end(), pad_by, ' ');
-      std::cout << "  " << s << description << std::endl;
+    for (const auto& table :
+         {std::cref(cfg::options), std::cref(cfg::program_options)}) {
+      for (const auto& [cmd, arg, val, description] : table.get()) {
+        std::string s = cmd;
+        s.append(" ");
+        s.append(arg);
+        // pad fixed column width
+        const auto pad_by = (s.size() <= opt_width) ? opt_width - s.size() : 0;
+        s.insert(s.end(), pad_by, ' ');
+        std::cout << "  " << s << description << std::endl;
+      }
     }
   }
 
@@ -886,6 +901,37 @@ struct cfg {
       if (std::holds_alternative<std::reference_wrapper<std::string>>(var)) {
         // parse string argument
         std::get<std::reference_wrapper<std::string>>(var).get() = argv[i];
+        continue;
+      }
+      if (std::holds_alternative<std::reference_wrapper<double>>(var)) {
+        // parse number argument
+        const auto argument = std::string_view{argv[i]};
+        auto val = 0.0;
+#if defined(__cpp_lib_to_chars)
+        const auto [end, error] = std::from_chars(
+            argument.data(), argument.data() + argument.size(), val);
+        const auto parsed =
+            error == std::errc{} and end == argument.data() + argument.size();
+#else
+        char* end = nullptr;
+        val = std::strtod(argv[i], &end);
+        const auto parsed =
+            not argument.empty() and end == argv[i] + argument.size();
+#endif
+        if (not parsed) {
+          std::cerr << "cannot parse option of " << argv[i - 1] << " "
+                    << argv[i] << std::endl;
+          std::exit(-1);
+        }
+        std::get<std::reference_wrapper<double>>(var).get() = val;
+        continue;
+      }
+      if (std::holds_alternative<
+              std::reference_wrapper<std::vector<std::string>>>(var)) {
+        // collect each argument of a repeated option
+        std::get<std::reference_wrapper<std::vector<std::string>>>(var)
+            .get()
+            .emplace_back(argv[i]);
         continue;
       }
     }

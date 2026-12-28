@@ -3768,4 +3768,38 @@ Feature: F
     detail::cfg::largv = argv;
     test_assert(std::empty(bdd::gherkin::feature_file()));
   }
+
+  {
+    using namespace ut;
+
+    // A program's options, after ut's: a number, a repeated option, a
+    // count and a flag, with ut's options still parsed.
+    const auto argc = detail::cfg::largc;
+    const auto argv = detail::cfg::largv;
+    auto share = 0.05;
+    auto levels = std::vector<std::string>{};
+    auto loads = std::size_t{0};
+    auto exclusive = false;
+    detail::cfg::program_options = {
+        {"--share", "<share>", std::ref(share), "a share"},
+        {"--level", "<level>", std::ref(levels), "a level, repeated"},
+        {"--loads", "<n>", std::ref(loads), "loads"},
+        {"--exclusive", "", std::ref(exclusive), "exclusive"}};
+    const char* args[] = {"ut", "--share",     "0.25",      "--level",
+                          "l1", "--loads",     "4096",      "--level",
+                          "l2", "--exclusive", "--feature", "f.feature"};
+    detail::cfg::parse(12, args);
+    test_assert(0.25 == share);
+    test_assert((std::vector<std::string>{"l1", "l2"} == levels));
+    test_assert(4096u == loads);
+    test_assert(exclusive);
+    test_assert("f.feature" == bdd::gherkin::feature_file());
+    test_assert(std::empty(detail::cfg::query_pattern));
+
+    detail::cfg::program_options.clear();
+    detail::cfg::feature_filename.clear();
+    detail::cfg::parse(argc, argv);
+    detail::cfg::largc = argc;
+    detail::cfg::largv = argv;
+  }
 }
